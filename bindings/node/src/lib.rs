@@ -6,6 +6,15 @@ use std::{sync::Mutex, time::Duration};
 use turnforge_host::{CancellationToken, Command, Events, Interaction, interaction};
 
 #[napi]
+pub fn prepare_control(state: String, command: String) -> Result<String> {
+    let parse =
+        |s: &str| serde_json::from_str(s).map_err(|_| Error::from_reason("invalid session state"));
+    turnforge_host::session_controls::plan(&parse(&state)?, parse(&command)?)
+        .map(|v| v.to_string())
+        .map_err(Error::from_reason)
+}
+
+#[napi]
 pub struct NativeCall {
     live: Mutex<Option<Interaction>>,
     events: Option<Events>,

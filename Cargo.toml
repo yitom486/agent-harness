@@ -1,6 +1,6 @@
 [package]
 name = "turnforge"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 description = "TurnForge: durable agent workflows, scoped conversations and tool approvals with pluggable runtimes"
 repository = "https://github.com/yitom486/turnforge"
@@ -43,6 +43,6 @@ path = "src/bin/memory.rs"
 required-features = ["mcp-stdio"]
 
 [workspace]
-members = ["bindings/core", "bindings/node", "bindings/python"]
+members = ["bindings/controls", "bindings/core", "bindings/node", "bindings/python"]
 default-members = ["."]
 resolver = "3"

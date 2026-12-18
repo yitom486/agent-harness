@@ -1,5 +1,5 @@
 'use strict'
-const { NativeCall, NativeShared } = require('./turnforge.node')
+const { NativeCall, NativeShared, prepareControl } = require('./turnforge.node')
 
 function createCall(hooks) {
   if (!hooks) return NativeCall.create()
@@ -129,4 +129,4 @@ class Harness {
   }
 }
 
-module.exports = { Harness }
+module.exports = { Harness, ...require('./controls.cjs')(prepareControl) }

@@ -4,7 +4,7 @@ const { mkdtempSync, existsSync, readFileSync, rmSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { resolve, join } = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
-const { Harness } = require('..')
+const { Harness, controlSession } = require('..')
 
 function setup(t, capability = 'ptc', codeMode = 'on') {
   const dir = mkdtempSync(join(tmpdir(), 'turnforge-'))
@@ -468,10 +468,14 @@ test('host-owned SDK session can steer in flight and replay without reopening', 
   const run = async (session, input) => {
     let output = ''
     let steering
+    const info = await controlSession(session, {op:'capabilities'})
+    assert.equal(info.value.controls.steering, 'inject')
+    assert.equal(info.value.controls.fork, false)
+    await assert.rejects(controlSession(session, {op:'fork'}))
     const unsubscribe = session.subscribe((event) => {
       if (event.type !== 'message_delta' || event.role !== 'agent') return
       output += event.text
-      if (!steering) steering = session.steer('focus')
+      if (!steering) steering = controlSession(session, {op:'steer', text:'focus'}, {active:true})
     })
     try {
       const result = await session.prompt(input, { timeoutMs: 5000 })

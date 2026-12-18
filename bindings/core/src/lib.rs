@@ -1,6 +1,7 @@
 //! Native host API. No network listener or application daemon.
 use base64::{Engine, engine::general_purpose::STANDARD};
 pub use turnforge::acp::{CancellationToken, Events, Interaction, SharedAcp, interaction};
+pub use turnforge::session_controls;
 use turnforge::{
     Image, MAX_IMAGE_BYTES, MAX_IMAGES,
     acp::{Control, Prompt},

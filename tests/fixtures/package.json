@@ -2,6 +2,6 @@
   "name": "turnforge-interop-tests",
   "private": true,
   "devDependencies": {
-    "@yitom/acp-client": "0.4.9"
+    "@yitom/acp-client": "0.4.10"
   }
 }

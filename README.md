@@ -8,10 +8,16 @@ Rust 项目可以在 `Cargo.toml` 中固定 Git 版本。仅使用本地会话�
 
 ```toml
 [dependencies]
-turnforge = { git = "https://github.com/yitom486/turnforge.git", tag = "v0.1.3", features = ["acp"] }
+turnforge = { git = "https://github.com/yitom486/turnforge.git", tag = "v0.1.4", features = ["acp"] }
 ```
 
 [Node.js / Bun](bindings/node/README.md) 和 [Python](bindings/python/README.md) 通过原生模块使用同一套 Rust 实现。可从 [GitHub Releases](https://github.com/yitom486/turnforge/releases) 下载与平台匹配的安装包。
+
+### 0.1.4 会话控制
+
+宿主已经持有 ACP 会话时，复用当前连接即可。Rust 通过 `session_controls::dispatch` 生成并发送受限的会话请求。Python 的 `control_session(state, command, send)` 使用相同规则。Node 原生包和 [便携控制包](bindings/controls/README.md) 都提供 `controlSession(handle, command, host)`，后者内嵌同一份 Rust 规则，适合随 Bun 编译到跨平台网关。便携包只包含控制能力，工作流、记忆与 SQLite 仍由原生库提供。
+
+从 acp-client 0.4.10 的 `session/capabilities` 获取当前会话，绑定宿主确认的 `active` 和 `registeredTools`。宿主负责鉴权与串行调度，不能将模型输入转为权限变更。支持查询能力、命令和配额，即时追加、取消、按检查点分支、压缩、切换模式和配置、调整审批以及撤销工具信任。Codex 会话回退与 Claude 文件回退使用不同操作，文件回退须独立确认。Pi 按会话能力决定是否即时追加，OpenCode 的队列由宿主负责。不支持的操作在发送前返回错误。
 
 ### 从 0.1.2 升级
 
@@ -317,4 +323,4 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-features -- --include-ignored
 ```
 
-默认测试桥为 `@yitom/acp-client@0.4.9`。可通过 `ACP_ENGINE_JS` 指向另一个可信版本的 `dist/sidecar.cjs` 绝对路径，复用相同的跨进程用例。测试通过只说明该桥在这些用例中可用，不代表真实模型、打包应用或所有运行时均已验证。
+默认测试桥为 `@yitom/acp-client@0.4.10`。可通过 `ACP_ENGINE_JS` 指向另一个可信版本的 `dist/sidecar.cjs` 绝对路径，复用相同的跨进程用例。测试通过只说明该桥在这些用例中可用，不代表真实模型、打包应用或所有运行时均已验证。

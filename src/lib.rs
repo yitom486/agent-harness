@@ -7,6 +7,8 @@ pub use image::{Attachment, Image, ImageRef, MAX_IMAGE_BYTES, MAX_IMAGES};
 pub mod memory;
 mod policy;
 pub mod ports;
+#[cfg(feature = "acp")]
+pub mod session_controls;
 mod telemetry;
 pub use agentpools::CancellationToken;
 pub use policy::{Allowance, Attempt, WorkflowPolicy, WorkflowUsage};

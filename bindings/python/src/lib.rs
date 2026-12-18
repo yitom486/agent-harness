@@ -105,8 +105,18 @@ impl Bridge {
         py.detach(move || drop(owner));
     }
 }
+#[pyfunction]
+fn prepare_control(state: &str, command: &str) -> PyResult<String> {
+    let parse =
+        |s| serde_json::from_str(s).map_err(|_| PyValueError::new_err("invalid control input"));
+    turnforge_host::session_controls::plan(&parse(state)?, parse(command)?)
+        .map(|v| v.to_string())
+        .map_err(PyValueError::new_err)
+}
+
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(prepare_control, module)?)?;
     module.add_function(wrap_pyfunction!(execute, module)?)?;
     module.add_class::<Cancellation>()?;
     module.add_class::<Bridge>()?;

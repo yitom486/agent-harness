@@ -9,7 +9,13 @@ from contextlib import AbstractContextManager
 from . import _native
 
 Cancellation = _native.Cancellation
-__all__ = ["Cancellation", "Harness", "SharedAcp"]
+__all__ = ["Cancellation", "Harness", "SharedAcp", "control_session"]
+
+
+def control_session(state, command, send):
+    """Dispatch only on the host connection that supplied the current snapshot."""
+    call = json.loads(_native.prepare_control(_encode(state), _encode(command)))
+    return send(call["method"], call["params"])
 
 
 def _encode(value: dict) -> str:
