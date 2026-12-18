@@ -1,8 +1,8 @@
 //! Bounded waves of host callbacks. Workers never own a database transaction.
-use super::Harness;
+use super::{Harness, attempt};
 use crate::{
-    Error, Evidence, Key, PendingStep, Result, Step, StepAction, StepClaim, StepResult,
-    ports::WorkflowStore,
+    Attempt, Error, Evidence, Key, PendingStep, Result, Step, StepAction, StepResult,
+    ports::WorkflowStore, telemetry,
 };
 use std::{sync::mpsc, thread};
 
@@ -17,6 +17,28 @@ impl<S: WorkflowStore> Harness<S> {
         workers: u16,
         execute: impl Fn(&Step, &str) -> Result<String> + Sync,
     ) -> Result<Vec<StepResult>> {
+        self.run_controlled(key, run, workers, |step, effect, _| execute(step, effect))
+    }
+
+    /// Forward attempt.cancel to ACP or another cooperative tool. A timeout never
+    /// detaches a worker or authorizes automatic redelivery of an uncertain effect.
+    pub fn run_controlled(
+        &mut self,
+        key: &Key,
+        run: &str,
+        workers: u16,
+        execute: impl Fn(&Step, &str, &Attempt) -> Result<String> + Sync,
+    ) -> Result<Vec<StepResult>> {
+        telemetry::operation("wave", || self.wave(key, run, workers, execute))
+    }
+
+    fn wave(
+        &mut self,
+        key: &Key,
+        run: &str,
+        workers: u16,
+        execute: impl Fn(&Step, &str, &Attempt) -> Result<String> + Sync,
+    ) -> Result<Vec<StepResult>> {
         if workers == 0 {
             return Err(Error::Invalid);
         }
@@ -25,28 +47,37 @@ impl<S: WorkflowStore> Harness<S> {
             let mut failure = None;
             let execute = &execute;
             for n in 0..workers {
-                let StepClaim {
-                    step,
-                    ticket,
-                    effect_id,
-                } = match self.claim_step(key, run) {
-                    Ok(Some(claim)) => claim,
-                    Ok(None) => break,
-                    Err(Error::Pending) if n > 0 => break,
-                    Err(err) => {
-                        failure = Some(err);
-                        break;
-                    }
-                };
-                if let Err(err) = self.update_step(key, run, &ticket, StepAction::Dispatch) {
+                let claim =
+                    match self.claim_step(key, run) {
+                        Ok(Some(claim)) => claim,
+                        Ok(None) => break,
+                        Err(
+                            Error::Pending | Error::RetryDeferred { .. } | Error::BudgetExhausted,
+                        ) if n > 0 => break,
+                        Err(err) => {
+                            failure = Some(err);
+                            break;
+                        }
+                    };
+                let span = telemetry::attempt(&claim);
+                let ticket = claim.ticket.clone();
+                if let Err(err) =
+                    span.in_scope(|| self.update_step(key, run, &ticket, StepAction::Dispatch))
+                {
                     failure = Some(err);
                     break;
                 }
                 let sender = tx.clone();
-                let active = ticket.clone();
+                let subscriber = tracing::dispatcher::get_default(Clone::clone);
                 let spawned = thread::Builder::new().spawn_scoped(scope, move || {
-                    let result = execute(&step, &effect_id);
-                    let _ = sender.send((active, step.id, result));
+                    let result = tracing::dispatcher::with_default(&subscriber, || {
+                        span.in_scope(|| {
+                            attempt::execute(&claim, |ctx| {
+                                execute(&claim.step, &claim.effect_id, ctx)
+                            })
+                        })
+                    });
+                    let _ = sender.send((span, claim, result));
                 });
                 if let Err(err) = spawned {
                     // The callback never started, so this attempt provably had no effect.
@@ -57,18 +88,8 @@ impl<S: WorkflowStore> Harness<S> {
             }
             drop(tx);
             let mut completed = Vec::new();
-            for (ticket, id, result) in rx {
-                match result.and_then(|output| {
-                    self.update_step(
-                        key,
-                        run,
-                        &ticket,
-                        StepAction::Complete {
-                            output: output.clone(),
-                        },
-                    )?;
-                    Ok(StepResult { id, output })
-                }) {
+            for (span, claim, result) in rx {
+                match span.in_scope(|| self.settle(key, run, claim, result)) {
                     Ok(done) => completed.push(done),
                     Err(err) => {
                         failure.get_or_insert(err);
@@ -90,7 +111,7 @@ impl<S: WorkflowStore> Harness<S> {
     ) -> Result<usize> {
         let mut count = 0;
         for pending in self.pending_steps(key, run)? {
-            let action = match probe(&pending)? {
+            let action = match telemetry::operation("reconcile", || probe(&pending))? {
                 Evidence::Unknown => continue,
                 Evidence::Expanded { output, tasks } => StepAction::Expand { output, tasks },
                 Evidence::Completed(output) => StepAction::Complete { output },

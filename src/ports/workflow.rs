@@ -1,6 +1,6 @@
 use crate::{
     Channel, Checkpoint, Key, PendingStep, Result, Step, StepAction, StepClaim, Task, Ticket,
-    UnfinishedWorkflow,
+    UnfinishedWorkflow, WorkflowPolicy, WorkflowUsage,
 };
 
 /// Each operation is atomic and scoped by the full conversation identity and run.
@@ -10,9 +10,22 @@ use crate::{
 /// existing successors on completion of the child graph. Rotate tickets on every claim,
 /// preserve effect IDs, and enforce transitions against the current ticket and phase.
 pub trait WorkflowStore {
-    fn start_graph(&mut self, key: &Key, run: &str, tasks: &[Task], parallelism: u16)
-    -> Result<()>;
-    fn start_workflow(&mut self, key: &Key, run: &str, steps: &[Step]) -> Result<()>;
+    fn start_graph(
+        &mut self,
+        key: &Key,
+        run: &str,
+        tasks: &[Task],
+        parallelism: u16,
+        policy: Option<WorkflowPolicy>,
+    ) -> Result<()>;
+    fn start_workflow(
+        &mut self,
+        key: &Key,
+        run: &str,
+        steps: &[Step],
+        policy: Option<WorkflowPolicy>,
+    ) -> Result<()>;
+    fn workflow_usage(&self, key: &Key, run: &str) -> Result<WorkflowUsage>;
     fn workflow(&self, key: &Key, run: &str) -> Result<Vec<Checkpoint>>;
     fn unfinished_workflows(
         &self,

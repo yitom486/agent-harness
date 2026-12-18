@@ -26,6 +26,10 @@ pub struct StepResult {
 #[serde(rename_all = "camelCase")]
 pub struct StepClaim {
     pub step: Step,
+    pub attempt: u32,
+    pub position: i64,
+    pub policy: Option<crate::WorkflowPolicy>,
+    pub trace_id: String,
     /// Stable across attempts. Pass to external services as the idempotency key.
     pub effect_id: String,
     /// Private to this attempt. Never pass to external services.

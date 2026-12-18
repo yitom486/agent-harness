@@ -44,3 +44,11 @@ db.run({ op: 'updateStep', ...run, ticket: 'opaque', action: { expand: { output:
 const pending: Promise<import('..').PendingStep[]> = db.run({ op: 'pendingSteps', ...run })
 // @ts-expect-error graph limits must be explicit
 db.run({ op: 'startGraph', ...run, tasks })
+const usage: Promise<import('..').WorkflowUsage> = db.run({ op: 'workflowUsage', ...run })
+db.run({
+  op: 'startGraph', ...run, tasks, parallelism: 2,
+  policy: {
+    maxSteps: 4, maxAttempts: 2, maxDispatches: 6, timeoutMs: 2000,
+    backoffMs: 100, maxBackoffMs: 500, tokens: { total: 100, perAttempt: 50 },
+  },
+})

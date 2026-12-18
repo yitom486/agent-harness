@@ -1,4 +1,5 @@
 //! Storage-independent input validation and use cases.
+mod attempt;
 mod execution;
 mod memory;
 mod scheduler;

@@ -1,8 +1,9 @@
 mod graph;
+mod limits;
 use super::{SqliteStore, changed, ledger::decode_state, transaction};
 use crate::{
     Channel, Checkpoint, Error, Key, PendingStep, Result, Step, StepAction, StepClaim, Task,
-    Ticket, UnfinishedWorkflow, ports::WorkflowStore,
+    Ticket, UnfinishedWorkflow, WorkflowPolicy, WorkflowUsage, ports::WorkflowStore,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -12,11 +13,19 @@ fn scope<'a>(key: &'a Key, run: &'a str) -> [&'a str; 5] {
 }
 
 fn workflow_id(db: &Connection, key: &Key, run: &str) -> Result<i64> {
-    db.query_row(
-        "SELECT id FROM workflows WHERE workspace=? AND principal=? AND channel=? AND name=? AND run=?",
-        scope(key, run),
-        |row| row.get(0),
-    ).optional()?.ok_or(Error::WorkflowMissing)
+    let sql = "SELECT id,trace_id FROM workflows
+               WHERE workspace=? AND principal=? AND channel=? AND name=? AND run=?";
+    db.query_row(sql, scope(key, run), |row| {
+        let span = tracing::Span::current();
+        if span.metadata().is_some_and(|m| {
+            m.name() == "workflow.operation" && m.target() == "agent_harness::workflow"
+        }) {
+            span.record("trace_id", row.get::<_, String>(1)?);
+        }
+        row.get(0)
+    })
+    .optional()?
+    .ok_or(Error::WorkflowMissing)
 }
 
 fn verify_plan(db: &Connection, id: i64, steps: &[Step]) -> Result<()> {
@@ -46,7 +55,7 @@ fn cancel_remaining(db: &Connection, id: i64) -> Result<usize> {
 
 fn register(db: &Connection, key: &Key, run: &str) -> Result<(i64, usize)> {
     let inserted = db.execute(
-        "INSERT INTO workflows(workspace,principal,channel,name,run) VALUES (?,?,?,?,?)
+        "INSERT INTO workflows(workspace,principal,channel,name,run,trace_id) VALUES (?,?,?,?,?,lower(hex(randomblob(16))))
              ON CONFLICT(workspace,principal,channel,name,run) DO NOTHING",
         scope(key, run),
     )?;
@@ -85,9 +94,11 @@ impl WorkflowStore for SqliteStore {
         run: &str,
         tasks: &[Task],
         parallelism: u16,
+        policy: Option<WorkflowPolicy>,
     ) -> Result<()> {
         let tx = transaction(&mut self.0)?;
         let (id, inserted) = register(&tx, key, run)?;
+        limits::register(&tx, id, inserted, policy)?;
         if inserted == 0 {
             graph::verify(&tx, id, tasks, parallelism)?;
         } else {
@@ -97,9 +108,16 @@ impl WorkflowStore for SqliteStore {
         Ok(())
     }
 
-    fn start_workflow(&mut self, key: &Key, run: &str, steps: &[Step]) -> Result<()> {
+    fn start_workflow(
+        &mut self,
+        key: &Key,
+        run: &str,
+        steps: &[Step],
+        policy: Option<WorkflowPolicy>,
+    ) -> Result<()> {
         let tx = transaction(&mut self.0)?;
         let (id, inserted) = register(&tx, key, run)?;
+        limits::register(&tx, id, inserted, policy)?;
         if inserted == 0 {
             if graph::limit(&tx, id)?.is_some() {
                 return Err(Error::PlanConflict);
@@ -115,6 +133,10 @@ impl WorkflowStore for SqliteStore {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    fn workflow_usage(&self, key: &Key, run: &str) -> Result<WorkflowUsage> {
+        limits::usage(&self.0, workflow_id(&self.0, key, run)?)
     }
 
     fn workflow(&self, key: &Key, run: &str) -> Result<Vec<Checkpoint>> {
@@ -157,19 +179,30 @@ impl WorkflowStore for SqliteStore {
     fn claim_step(&mut self, key: &Key, run: &str) -> Result<Option<StepClaim>> {
         let tx = transaction(&mut self.0)?;
         let id = workflow_id(&tx, key, run)?;
+        let policy = limits::read(&tx, id)?;
+        let now = limits::now_ms()?;
         let position = match graph::limit(&tx, id)? {
-            Some(limit) => graph::ready(&tx, id, limit)?,
+            Some(limit) => graph::ready(&tx, id, limit, now, policy.map(|p| p.max_attempts))?,
             None => next_ordered(&tx, id)?,
         };
         let Some(position) = position else {
             return Ok(None);
         };
+        limits::reserve(&tx, id, position, policy, now)?;
+        let trace_id: String =
+            tx.query_row("SELECT trace_id FROM workflows WHERE id=?", [id], |r| {
+                r.get(0)
+            })?;
         let claim = tx.query_row(
             "UPDATE workflow_steps SET phase='opening',ticket=lower(hex(randomblob(16)))
-             WHERE workflow=? AND position=? AND phase='queued' RETURNING step,input,effect_id,ticket",
+             WHERE workflow=? AND position=? AND phase='queued' RETURNING step,input,effect_id,ticket,attempts+1",
             params![id, position],
             |r| Ok(StepClaim {
                 step: Step { id: r.get(0)?, input: r.get(1)? },
+                attempt: r.get(4)?,
+                policy,
+                trace_id,
+                position,
                 effect_id: r.get(2)?,
                 ticket: Ticket(r.get(3)?),
             }),
@@ -207,7 +240,10 @@ impl WorkflowStore for SqliteStore {
         let id = workflow_id(&tx, key, run)?;
         let (from, to, output) = match action {
             StepAction::Release => ("opening", "queued", None),
-            StepAction::Dispatch => ("opening", "sent", None),
+            StepAction::Dispatch => {
+                limits::dispatch(&tx, id, ticket)?;
+                ("opening", "sent", None)
+            }
             StepAction::Complete { output } => ("sent", "done", Some(output)),
             StepAction::Expand { output, tasks } => {
                 let parent: String = tx.query_row(
@@ -218,13 +254,20 @@ impl WorkflowStore for SqliteStore {
                 if graph::stopped(&tx, id)? {
                     return Err(Error::Abandoned);
                 }
+                let usage = limits::usage(&tx, id)?;
+                if let Some(p) = usage.policy {
+                    p.validate((usage.steps as usize).saturating_add(tasks.len()))?;
+                }
                 graph::expand(&tx, id, &parent, &tasks)?;
                 ("sent", "done", Some(output))
             }
             StepAction::RetryAfterNoEffect if graph::stopped(&tx, id)? => {
                 ("sent", "cancelled", None)
             }
-            StepAction::RetryAfterNoEffect => ("sent", "queued", None),
+            StepAction::RetryAfterNoEffect => {
+                limits::retry(&tx, id, ticket)?;
+                ("sent", "queued", None)
+            }
             StepAction::Abandon => ("sent", "abandoned", None),
         };
         changed(tx.execute(

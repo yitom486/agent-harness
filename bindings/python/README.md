@@ -67,3 +67,9 @@ active = db.run(dict(job, op="pendingSteps"))
 ```
 
 仍通过 `claimStep` 领取任务。需要动态拆分时，在 `dispatch` 后提交 `updateStep`，使用 `{"expand": {"output": result, "tasks": children}}` 作为 action。新增子任务的依赖只能引用同一批子任务。
+
+## 执行策略
+
+`startWorkflow` 和 `startGraph` 可携带同一份 [policy](../../README.md#工作流预算超时和退避)。必填字段是 `maxSteps`、`maxDispatches`、`maxAttempts`、`timeoutMs`、`backoffMs`、`maxBackoffMs`。可选的 `tokens` 和 `costMicros` 各包含 `total` 与 `perAttempt`。重启后以相同参数重新打开计划。
+
+用 `workflowUsage` 加 `key` 和 `run` 查询已预留额度及 `nextRetryAtMs`。手动调用 `claimStep` 时，宿主按返回的 `policy.timeoutMs` 管理工具取消和资源回收。超时只能触发核对，不能直接发送 `retryAfterNoEffect`。预留额度与模型服务实际用量需分别核对。

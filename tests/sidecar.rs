@@ -321,3 +321,49 @@ fn shared_and_isolated_routes_share_receipts_but_never_share_owners() {
     assert_eq!(count(), 2);
     assert_eq!(db.history(&main).unwrap().len(), 3);
 }
+
+#[test]
+#[ignore = "requires Node and the published ACP sidecar, see README"]
+fn workflow_deadline_cancels_acp_and_waits_for_cleanup() {
+    use agent_harness::{Step, WorkflowPolicy};
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(root.path());
+    let path = root.path().join("db");
+    let key = Key::new("app", "owner", Channel::Topic, "slow");
+    let mut db = Harness::open(&path).unwrap();
+    let policy = WorkflowPolicy {
+        max_steps: 1,
+        max_attempts: 2,
+        max_dispatches: 2,
+        timeout_ms: 2000,
+        backoff_ms: 5,
+        max_backoff_ms: 50,
+        tokens: None,
+        cost_micros: None,
+    };
+    db.start_workflow_with_policy(
+        &key,
+        "run",
+        &[Step {
+            id: "wait".into(),
+            input: "wait".into(),
+        }],
+        policy,
+    )
+    .unwrap();
+    let result = db.run_controlled(&key, "run", 1, |step, effect, attempt| {
+        let mut worker = Harness::open(&path)?;
+        match worker.ask_acp(&key, "local", effect, &step.input, &cfg, &attempt.cancel) {
+            Err(AcpError::Cancelled) => Err(Error::Cancelled),
+            other => panic!("expected ACP cancellation, got {other:?}"),
+        }
+    });
+    assert!(matches!(result, Err(Error::Timeout)));
+    let calls = fs::read_to_string(root.path().join("calls")).unwrap();
+    assert_eq!(calls.matches("session/prompt").count(), 1);
+    assert_eq!(calls.matches("session/cancel").count(), 1);
+    assert!(db.pending(&key).unwrap().is_none());
+    // Cancelling a prompt does not prove absence of tool effects.
+    assert!(db.pending_step(&key, "run").unwrap().unwrap().dispatched);
+    assert!(matches!(db.claim_step(&key, "run"), Err(Error::Pending)));
+}

@@ -158,6 +158,34 @@ except RuntimeError as error:
         active = self.db.run(dict(scope, op="pendingSteps"))
         self.assertEqual([item["id"] for item in active], ["0", "1"])
 
+        # A different run has five worker slots but only one affordable dispatch.
+        scope = {"key": self.key, "run": "budget"}
+        policy = {
+            "maxSteps": 5,
+            "maxAttempts": 2,
+            "maxDispatches": 5,
+            "timeoutMs": 5000,
+            "backoffMs": 100,
+            "maxBackoffMs": 400,
+            "tokens": {"total": 150, "perAttempt": 100},
+        }
+        self.db.run(
+            dict(scope, op="startGraph", tasks=tasks, parallelism=5, policy=policy)
+        )
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            self.assertCountEqual(
+                pool.map(claim, range(5)), ["0", "busy", "busy", "busy", "busy"]
+            )
+        (only,) = self.db.run(dict(scope, op="pendingSteps"))
+        update = dict(scope, op="updateStep", ticket=only["ticket"])
+        self.db.run(dict(update, action="dispatch"))
+        self.db.run(dict(update, action={"complete": {"output": "saved"}}))
+        usage = Harness(self.path).run(dict(scope, op="workflowUsage"))
+        self.assertEqual(usage["reservedTokens"], 100)
+        self.assertEqual(usage["dispatches"], 1)
+        with self.assertRaisesRegex(RuntimeError, "budget exhausted"):
+            self.db.run(dict(scope, op="claimStep"))
+
     @unittest.skipUnless(
         (ROOT / "bindings/node/agent-harness.node").exists(),
         "build the Node binding first",

@@ -1,7 +1,9 @@
-use super::Harness;
+use super::{Harness, attempt};
+use crate::telemetry;
 use crate::{
     Channel, Checkpoint, Error, Key, PendingStep, Result, Step, StepAction, StepClaim, StepResult,
-    Task, Ticket, UnfinishedWorkflow, ports::WorkflowStore, validate,
+    Task, Ticket, UnfinishedWorkflow, WorkflowPolicy, WorkflowUsage, ports::WorkflowStore,
+    validate,
 };
 use std::collections::HashSet;
 
@@ -13,7 +15,26 @@ pub(super) fn validate_run(key: &Key, run: &str) -> Result<()> {
 impl<S: WorkflowStore> Harness<S> {
     /// Create the entire plan atomically. Reopening with the same plan is a no-op.
     pub fn start_workflow(&mut self, key: &Key, run: &str, steps: &[Step]) -> Result<()> {
+        self.start_workflow_with_policy(key, run, steps, None)
+    }
+
+    pub fn workflow_usage(&self, key: &Key, run: &str) -> Result<WorkflowUsage> {
         validate_run(key, run)?;
+        self.store.workflow_usage(key, run)
+    }
+
+    pub fn start_workflow_with_policy(
+        &mut self,
+        key: &Key,
+        run: &str,
+        steps: &[Step],
+        policy: impl Into<Option<WorkflowPolicy>>,
+    ) -> Result<()> {
+        let policy = policy.into();
+        validate_run(key, run)?;
+        if let Some(p) = policy {
+            p.validate(steps.len())?;
+        }
         if steps.is_empty() {
             return Err(Error::Invalid);
         }
@@ -24,7 +45,9 @@ impl<S: WorkflowStore> Harness<S> {
                 return Err(Error::Invalid);
             }
         }
-        self.store.start_workflow(key, run, steps)
+        telemetry::operation("start_workflow", || {
+            self.store.start_workflow(key, run, steps, policy)
+        })
     }
 
     pub fn workflow(&self, key: &Key, run: &str) -> Result<Vec<Checkpoint>> {
@@ -46,7 +69,7 @@ impl<S: WorkflowStore> Harness<S> {
     /// None means every step completed. Active and terminated workflows return errors.
     pub fn claim_step(&mut self, key: &Key, run: &str) -> Result<Option<StepClaim>> {
         validate_run(key, run)?;
-        self.store.claim_step(key, run)
+        telemetry::operation("claim", || self.store.claim_step(key, run))
     }
 
     pub fn pending_step(&self, key: &Key, run: &str) -> Result<Option<PendingStep>> {
@@ -76,45 +99,39 @@ impl<S: WorkflowStore> Harness<S> {
             StepAction::Expand { tasks, .. } => validate_graph(tasks)?,
             _ => (),
         }
-        self.store.update_step(key, run, ticket, action)
+        let op = match &action {
+            StepAction::Dispatch => "dispatch",
+            StepAction::Release => "release",
+            StepAction::Complete { .. } => "complete",
+            StepAction::Expand { .. } => "expand",
+            StepAction::Abandon => "abandon",
+            StepAction::RetryAfterNoEffect => "retry",
+        };
+        telemetry::operation(op, || self.store.update_step(key, run, ticket, action))
     }
 
     pub fn cancel_workflow(&mut self, key: &Key, run: &str) -> Result<()> {
         validate_run(key, run)?;
-        self.store.cancel_workflow(key, run)
+        telemetry::operation("cancel", || self.store.cancel_workflow(key, run))
     }
 
     /// Execute at most one step outside all storage transactions. The callback
-    /// receives the stable effect ID, never the claim ticket. Any error or panic
-    /// after dispatch leaves an uncertain receipt for explicit reconciliation.
+    /// receives the stable effect ID, never the claim ticket. Only an explicit
+    /// RetryableNoEffect error permits requeueing after dispatch.
     pub fn run_step(
         &mut self,
         key: &Key,
         run: &str,
         execute: impl FnOnce(&mut Self, &Step, &str) -> Result<String>,
     ) -> Result<Option<StepResult>> {
-        let Some(StepClaim {
-            step,
-            ticket,
-            effect_id,
-        }) = self.claim_step(key, run)?
-        else {
+        let Some(claim) = self.claim_step(key, run)? else {
             return Ok(None);
         };
-        self.update_step(key, run, &ticket, StepAction::Dispatch)?;
-        let output = execute(self, &step, &effect_id)?;
-        self.update_step(
-            key,
-            run,
-            &ticket,
-            StepAction::Complete {
-                output: output.clone(),
-            },
-        )?;
-        Ok(Some(StepResult {
-            id: step.id,
-            output,
-        }))
+        telemetry::attempt(&claim).in_scope(|| {
+            self.update_step(key, run, &claim.ticket, StepAction::Dispatch)?;
+            let result = attempt::execute(&claim, |_| execute(self, &claim.step, &claim.effect_id));
+            self.settle(key, run, claim, result).map(Some)
+        })
     }
 }
 
@@ -156,16 +173,33 @@ impl<S: WorkflowStore> Harness<S> {
         tasks: &[Task],
         parallelism: u16,
     ) -> Result<()> {
+        self.start_graph_with_policy(key, run, tasks, parallelism, None)
+    }
+
+    pub fn start_graph_with_policy(
+        &mut self,
+        key: &Key,
+        run: &str,
+        tasks: &[Task],
+        parallelism: u16,
+        policy: impl Into<Option<WorkflowPolicy>>,
+    ) -> Result<()> {
+        let policy = policy.into();
         validate_run(key, run)?;
+        if let Some(p) = policy {
+            p.validate(tasks.len())?;
+        }
         if parallelism == 0 {
             return Err(Error::Invalid);
         }
         validate_graph(tasks)?;
-        self.store.start_graph(key, run, tasks, parallelism)
+        telemetry::operation("start_graph", || {
+            self.store.start_graph(key, run, tasks, parallelism, policy)
+        })
     }
 
     pub fn pending_steps(&self, key: &Key, run: &str) -> Result<Vec<PendingStep>> {
         validate_run(key, run)?;
-        self.store.pending_steps(key, run)
+        telemetry::operation("pending", || self.store.pending_steps(key, run))
     }
 }

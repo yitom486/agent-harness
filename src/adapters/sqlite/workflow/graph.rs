@@ -114,7 +114,13 @@ pub(super) fn stopped(db: &Connection, id: i64) -> Result<bool> {
         .exists([id])?)
 }
 
-pub(super) fn ready(db: &Connection, id: i64, limit: u16) -> Result<Option<i64>> {
+pub(super) fn ready(
+    db: &Connection,
+    id: i64,
+    limit: u16,
+    now: i64,
+    max_attempts: Option<u16>,
+) -> Result<Option<i64>> {
     let active: u16 = db.query_row(
         "SELECT count(*) FROM workflow_steps WHERE workflow=? AND phase IN ('opening','sent')",
         [id],
@@ -126,18 +132,29 @@ pub(super) fn ready(db: &Connection, id: i64, limit: u16) -> Result<Option<i64>>
     if active >= limit {
         return Err(Error::Pending);
     }
-    let next = db
-        .query_row(
-            "SELECT s.position FROM workflow_steps s
-         WHERE s.workflow=? AND s.phase='queued' AND NOT EXISTS (
+    const READY: &str = "SELECT s.position FROM workflow_steps s
+         WHERE s.workflow=?1 AND s.phase='queued' AND NOT EXISTS (
            SELECT 1 FROM workflow_edges e JOIN workflow_steps p
            ON p.workflow=e.workflow AND p.step=e.prerequisite
            WHERE e.workflow=s.workflow AND e.child=s.step AND p.phase!='done'
-         ) ORDER BY s.position LIMIT 1",
-            [id],
+         )";
+    let next = if let Some(cap) = max_attempts {
+        // Never let a sleeping or exhausted task stall independent siblings.
+        db.query_row(
+            &format!(
+                "{READY} ORDER BY s.attempts>=?2,
+            CASE WHEN s.ready_at>?3 THEN s.ready_at ELSE 0 END,s.position LIMIT 1"
+            ),
+            params![id, cap, now],
             |r| r.get(0),
         )
-        .optional()?;
+        .optional()?
+    } else {
+        db.query_row(&format!("{READY} ORDER BY s.position LIMIT 1"), [id], |r| {
+            r.get(0)
+        })
+        .optional()?
+    };
     if next.is_none() {
         if active > 0 {
             return Err(Error::Pending);

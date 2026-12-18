@@ -39,7 +39,35 @@ export type TurnCounts = Record<State['kind'], number>
 export type Step = { id: string; input: string }
 export type Task = Step & { dependsOn: string[] }
 export type Checkpoint = { id: string; state: State }
-export type StepClaim = { step: Step; effectId: string; ticket: string }
+export type Allowance = { total: number; perAttempt: number }
+export type WorkflowPolicy = {
+  maxSteps: number
+  maxDispatches: number
+  maxAttempts: number
+  timeoutMs: number
+  backoffMs: number
+  maxBackoffMs: number
+  tokens?: Allowance | null
+  costMicros?: Allowance | null
+}
+export type WorkflowUsage = {
+  policy: WorkflowPolicy | null
+  dispatches: number
+  steps: number
+  reservedTokens: number | null
+  reservedCostMicros: number | null
+  traceId: string
+  nextRetryAtMs: number | null
+}
+export type StepClaim = {
+  step: Step
+  effectId: string
+  ticket: string
+  position: number
+  attempt: number
+  policy: WorkflowPolicy | null
+  traceId: string
+}
 export type PendingStep = { id: string; effectId: string; ticket: string; dispatched: boolean }
 export type StepAction =
   | 'dispatch'
@@ -50,9 +78,10 @@ export type StepAction =
   | { expand: { output: string; tasks: Task[] } }
 type Workflow = Scoped & { run: string }
 type Operations = {
-  startGraph: [Workflow & { tasks: Task[]; parallelism: number }, null]
+  startGraph: [Workflow & { tasks: Task[]; parallelism: number; policy?: WorkflowPolicy }, null]
   pendingSteps: [Workflow, PendingStep[]]
-  startWorkflow: [Workflow & { steps: Step[] }, null]
+  startWorkflow: [Workflow & { steps: Step[]; policy?: WorkflowPolicy }, null]
+  workflowUsage: [Workflow, WorkflowUsage]
   workflow: [Workflow, Checkpoint[]]
   claimStep: [Workflow, StepClaim | null]
   pendingStep: [Workflow, PendingStep | null]

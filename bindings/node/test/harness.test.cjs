@@ -252,3 +252,31 @@ test('graph expansion and concurrent claims share one persisted limit', async (t
   await update(last.ticket, { complete: { output: 'z' } })
   assert.equal((await db.run(ops('claimStep'))).step.id, 'join')
 })
+
+test('workflow reservations and backoff are durable across native handles', async (t) => {
+  const { db, dir, key } = setup(t)
+  const job = { key, run: 'limited' }
+  const policy = {
+    maxSteps: 2, maxDispatches: 3, maxAttempts: 2,
+    timeoutMs: 5000, backoffMs: 60000, maxBackoffMs: 90000,
+    tokens: { total: 900, perAttempt: 300 },
+    costMicros: { total: 3000, perAttempt: 1500 },
+  }
+  const steps = [{ id: 'first', input: 'input' }]
+  await db.run({ op: 'startWorkflow', ...job, steps, policy })
+  const claim = await db.run({ op: 'claimStep', ...job })
+  assert.equal(claim.attempt, 1)
+  assert.deepEqual(claim.policy, policy)
+  const update = { op: 'updateStep', ...job, ticket: claim.ticket }
+  await db.run({ ...update, action: 'dispatch' })
+  await db.run({ ...update, action: 'retryAfterNoEffect' })
+  const other = new Harness(join(dir, 'db'))
+  const usage = await other.run({ op: 'workflowUsage', ...job })
+  assert.equal(usage.traceId, claim.traceId)
+  assert.equal(usage.dispatches, 1)
+  assert.equal(usage.reservedTokens, 300)
+  assert.equal(usage.reservedCostMicros, 1500)
+  assert.ok(usage.nextRetryAtMs > Date.now())
+  await assert.rejects(other.run({ op: 'claimStep', ...job }), /retry deferred/)
+  await assert.rejects(other.run({ op: 'startWorkflow', ...job, steps }), /different plan/)
+})

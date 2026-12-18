@@ -3,8 +3,11 @@ mod adapters;
 mod application;
 mod domain;
 pub mod memory;
+mod policy;
 pub mod ports;
 mod telemetry;
+pub use agentpools::CancellationToken;
+pub use policy::{Allowance, Attempt, WorkflowPolicy, WorkflowUsage};
 mod workflow;
 pub use workflow::{
     Checkpoint, Evidence, PendingStep, Step, StepAction, StepClaim, StepResult, Task,
@@ -30,6 +33,14 @@ pub use application::Harness;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("workflow budget exhausted")]
+    BudgetExhausted,
+    #[error("retry deferred until {until_ms} ms since Unix epoch")]
+    RetryDeferred { until_ms: i64 },
+    #[error("attempt exceeded its deadline")]
+    Timeout,
+    #[error("transient failure, execution stopped without side effects")]
+    RetryableNoEffect,
     #[error("task dependencies must be unique, known and acyclic")]
     InvalidDependencies,
     #[error("multiple active steps, use pending_steps")]

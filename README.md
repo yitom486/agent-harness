@@ -84,7 +84,7 @@ assert_eq!(db.claim_next(&key, "local")?.unwrap().request, "r1");
 
 执行中使用专属的 `CancellationToken` 请求停止。领取前令牌已取消时，队列保持原样。领取后，只有确认未发送或原请求明确返回取消且连接成功关闭，适配器才记录取消。仅收到取消指令的回执、等待取消超时或结果不确定时，需核对 `pending`。其他后端自行确认已停止并完成资源清理后才能调用 `confirm_cancel`。取消不会撤销工具已经产生的副作用。
 
-数据库首次打开时在事务内迁移到版本 5。升级保留版本 1 至 4 的会话、原生 ID、旧票据、回复、已有记忆和顺序任务。旧版程序无法读取升级后的数据库。队列和会话共用一份请求记录。
+数据库首次打开时在事务内迁移到版本 6。升级保留版本 1 至 5 的会话、原生 ID、旧票据、回复、已有记忆、顺序任务和任务图。旧记录只统计能确认的发送，无法追溯升级前的重试次数。旧版程序无法读取升级后的数据库。队列和会话共用一份请求记录。
 
 ## 步骤级恢复
 
@@ -146,7 +146,7 @@ assert_eq!(next[0].id, "join");
 # Ok::<(), agent_harness::Error>(())
 ```
 
-`run_ready` 启动一批 Rust 线程，在返回前等待所有已启动的回调结束。示例允许本次调用使用 4 个线程，整个工作流同时最多有 2 项处于 `Opening` 或 `Sent`。该限制由共享同一数据库的进程共同遵守。一个回调报错时，成功分支仍会提交，调用返回错误，可用 `workflow` 读取结果。全部完成返回空列表。仍有活动任务但无可领取节点时返回 `Pending`。宿主管理各执行器的超时、资源预算和下一批调度。相同 ACP 会话仍按顺序运行，实际并发需要可独立工作的会话。
+`run_ready` 启动一批 Rust 线程，在返回前等待所有已启动的回调结束。示例允许本次调用使用 4 个线程，整个工作流同时最多有 2 项处于 `Opening` 或 `Sent`。该限制由共享同一数据库的进程共同遵守。一个回调报错时，成功分支仍会提交，调用返回错误，可用 `workflow` 读取结果。全部完成返回空列表。仍有活动任务但无可领取节点时返回 `Pending`。宿主选择执行策略并安排下一批调度。相同 ACP 会话仍按顺序运行，实际并发需要可独立工作的会话。
 
 **动态拆分**使用 `claim_step` 和 `Dispatch` 领取并启动规划任务。宿主审核新计划、任务规模与权限后，调用 `update_step` 并传入 `StepAction::Expand { output, tasks }`。同一事务保存父任务结果和新任务，把原有后继连接到这批新任务的全部叶子节点。子任务可以再次展开，新增依赖只能引用本批次内的任务，ID 必须在整个工作流内唯一。已开始的任务无法被追加入新的前置条件。任务图只决定何时可执行，工具授权和结果传递由宿主负责。
 
@@ -159,7 +159,39 @@ assert_eq!(next[0].id, "join");
 | `Expanded` | 依据已确认的规划结果保存子任务和依赖。 |
 | `StoppedWithoutEffect` | 原执行确已停止且没有副作用时释放或重新排队。下一批领取会更新票据，保留原幂等键。 |
 
-每次核对只处理一遍活动票据。超时本身不能证明任务没有产生副作用。放弃某项已发送任务会停止整个图，撤销尚未发送的任务，其他已获准发送的分支仍须逐项核对。自定义存储实现需要实现 `WorkflowStore::start_graph` 和 `pending_steps`，并保证领取、并发检查和依赖更新在各自事务内完成。
+每次核对只处理一遍活动票据。超时本身不能证明任务没有产生副作用。放弃某项已发送任务会停止整个图，撤销尚未发送的任务，其他已获准发送的分支仍须逐项核对。自定义存储需要适配 `WorkflowStore` 的策略参数及 `workflow_usage`，并保证领取、预算检查和依赖更新在各自事务内完成。
+
+## 工作流预算、超时和退避
+
+顺序任务使用 `start_workflow_with_policy`，任务图使用 `start_graph_with_policy`。策略随计划一起提交，重复提交时必须一致。没有策略的工作流继续使用既有调度规则。下面的数值仅用于示例。
+
+```rust
+use agent_harness::{Allowance, Channel, Error, Harness, Key, Step, WorkflowPolicy};
+let mut db = Harness::open(":memory:")?;
+let key = Key::new("team", "owner", Channel::Topic, "batch");
+let policy = WorkflowPolicy {
+    max_steps: 32, max_dispatches: 48, max_attempts: 3,
+    timeout_ms: 30_000, backoff_ms: 1_000, max_backoff_ms: 8_000,
+    tokens: Some(Allowance { total: 12_000, per_attempt: 2_000 }),
+    cost_micros: None,
+};
+let plan = [Step { id: "normalize".into(), input: "source".into() }];
+db.start_workflow_with_policy(&key, "v1", &plan, policy)?;
+db.run_controlled(&key, "v1", 1, |step, _effect_id, attempt| {
+    if attempt.cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    Ok(step.input.to_uppercase())
+})?;
+let usage = db.workflow_usage(&key, "v1")?;
+assert_eq!(usage.dispatches, 1);
+assert_eq!(usage.reserved_tokens, Some(2_000));
+# Ok::<(), agent_harness::Error>(())
+```
+
+- **资源上限**覆盖动态扩展后的总步骤数、累计发送次数和单步尝试次数。Token 与费用额度可选，费用单位由宿主固定为同一种货币的百万分之一。额度按每次发送的声明上限保守扣减。上例最多允许 6 次发送。领取时锁住名额，未发送释放后可复用。发送确认、次数及预留在同一事务提交，重试也占用额度。实际用量和单次开销上限由宿主与模型服务核验，库不会推算账单或自动退还差额。
+- **协作式超时**从执行回调开始计时。使用 `run_controlled` 将 `&attempt.cancel` 传给 `ask_acp`，自定义工具需响应取消。运行器等工作线程退出才返回。忽略取消的工具仍可能阻塞，普通 `run_ready` 和 `run_step` 的回调不能接收取消令牌。超时后收到可信成功结果会保存结果并返回 `Timeout`，结果未知则保留 `Sent`。直接用 `claim_step` 手动调度时，宿主执行超时控制。
+- **重试规则**要求确认原任务已停止且没有副作用。仅当故障可重试且满足上述条件时，回调才可返回 `RetryableNoEffect`。已确认无副作用的重试按初始延迟逐次翻倍，达到上限后不再增加。退避时间保存在数据库，其他就绪分支可以先运行。宿主按 `RetryDeferred { until_ms }` 或用量中的 `next_retry_at_ms` 安排下一批，时间使用 Unix 毫秒。没有后台轮询。达到预算上限时领取返回 `BudgetExhausted`，保留此前结果。普通报错、超时或取消均不足以授权重试。
 
 ## 记忆与权限
 
@@ -199,6 +231,8 @@ cargo build --locked --features mcp-stdio --bin agent-harness-memory
 宿主负责认证并固定可执行文件、数据库路径和身份参数，参数应使用非敏感标识。不要让不可信的智能体直接读数据库、改启动命令或任意执行本地程序。其他 MCP 服务与智能体自带工具有各自的授权路径。需要使用本库授权表时，负责分发调用的宿主必须在实际执行前检查 `tool_allowed`，单独设置授权记录不会拦截第三方工具。
 
 ## 遥测与跨语言绑定
+
+工作流通过 `agent_harness::workflow` 发出 `tracing` 事件。宿主应在启动并发任务之前初始化订阅器。范围涵盖创建、领取、发送、执行、完成、扩展、重试与核对。工作线程沿用调用方订阅器和父级 span，内部 ACP 调用也可关联。每个工作流有独立的随机 `trace_id`，跨重启保持稳定。库记录步骤位置、尝试序号、状态类别、耗时与退避时间，不记录输入、输出、票据、用户标识或错误原文。宿主回调自行输出的内容需自行脱敏。
 
 `Harness::turn_counts` 按会话读取各请求状态的当前数量，无需查询原文。启用 ACP 后通过 Rust `tracing` 发出操作类型、共享模式、结果类别和耗时。缓存重放、空队列、执行完成和失败有不同标记。库不安装全局订阅器或导出器。计数是当前数据库快照，追踪是单次调用的观测记录，两者不能直接替代模型用量统计。
 

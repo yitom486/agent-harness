@@ -1,6 +1,8 @@
 //! Native host API. No network listener or application daemon.
 pub use agent_harness::acp::{CancellationToken, SharedAcp};
-use agent_harness::{Channel, Harness, Key, Step, StepAction, Task, Ticket, acp::AcpEngineConfig};
+use agent_harness::{
+    Channel, Harness, Key, Step, StepAction, Task, Ticket, WorkflowPolicy, acp::AcpEngineConfig,
+};
 use agentpools_acp_engine::AcpEngineAgentOptions;
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +14,7 @@ pub enum Command {
         run: String,
         tasks: Vec<Task>,
         parallelism: u16,
+        policy: Option<WorkflowPolicy>,
     },
     PendingSteps {
         key: Key,
@@ -21,6 +24,11 @@ pub enum Command {
         key: Key,
         run: String,
         steps: Vec<Step>,
+        policy: Option<WorkflowPolicy>,
+    },
+    WorkflowUsage {
+        key: Key,
+        run: String,
     },
     Workflow {
         key: Key,
@@ -183,9 +191,16 @@ impl Command {
                 run,
                 tasks,
                 parallelism,
-            } => encode(db.start_graph(&key, &run, &tasks, parallelism)?),
+                policy,
+            } => encode(db.start_graph_with_policy(&key, &run, &tasks, parallelism, policy)?),
+            WorkflowUsage { key, run } => encode(db.workflow_usage(&key, &run)?),
             PendingSteps { key, run } => encode(db.pending_steps(&key, &run)?),
-            StartWorkflow { key, run, steps } => encode(db.start_workflow(&key, &run, &steps)?),
+            StartWorkflow {
+                key,
+                run,
+                steps,
+                policy,
+            } => encode(db.start_workflow_with_policy(&key, &run, &steps, policy)?),
             Workflow { key, run } => encode(db.workflow(&key, &run)?),
             ClaimStep { key, run } => encode(db.claim_step(&key, &run)?),
             PendingStep { key, run } => encode(db.pending_step(&key, &run)?),
