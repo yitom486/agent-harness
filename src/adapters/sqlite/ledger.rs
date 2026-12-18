@@ -1,3 +1,4 @@
+mod images;
 use super::{SqliteStore, changed, transaction};
 use crate::{
     Channel, Claim, Error, Key, Pending, Result, Start, State, Ticket, Turn, TurnCounts,
@@ -50,16 +51,22 @@ fn ensure_session(db: &Connection, key: &Key, runtime: &str) -> Result<(i64, Opt
     Ok((id, None))
 }
 
-fn prior(db: &Connection, id: i64, request: &str, input: &str) -> Result<Option<State>> {
-    let row: Option<(String, String, Option<String>)> = db
+fn prior(
+    db: &Connection,
+    id: i64,
+    request: &str,
+    input: &str,
+    manifest: &str,
+) -> Result<Option<State>> {
+    let row: Option<(String, String, Option<String>, String)> = db
         .query_row(
-            "SELECT input,phase,output FROM turns WHERE session=? AND request=?",
+            "SELECT input,phase,output,images FROM turns WHERE session=? AND request=?",
             params![id, request],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
     match row {
-        Some((original, phase, output)) if original == input => {
+        Some((original, phase, output, saved)) if original == input && saved == manifest => {
             Ok(Some(decode_state(&phase, output)?))
         }
         Some(_) => Err(Error::Conflict),
@@ -68,10 +75,18 @@ fn prior(db: &Connection, id: i64, request: &str, input: &str) -> Result<Option<
 }
 
 impl ExecutionStore for SqliteStore {
-    fn begin(&mut self, key: &Key, runtime: &str, request: &str, input: &str) -> Result<Start> {
+    fn begin(
+        &mut self,
+        key: &Key,
+        runtime: &str,
+        request: &str,
+        input: &str,
+        images: &[crate::Image],
+    ) -> Result<Start> {
+        let manifest = images::manifest(images)?;
         let tx = transaction(&mut self.0)?;
         let (id, resume) = ensure_session(&tx, key, runtime)?;
-        if let Some(state) = prior(&tx, id, request, input)? {
+        if let Some(state) = prior(&tx, id, request, input, &manifest)? {
             return state.replay();
         }
         if tx
@@ -83,10 +98,11 @@ impl ExecutionStore for SqliteStore {
             return Err(Error::Pending);
         }
         let ticket = tx.query_row(
-            "INSERT INTO turns(session,request,input,phase) VALUES (?,?,?,'opening') RETURNING ticket",
-            params![id, request, input],
+            "INSERT INTO turns(session,request,input,images,phase) VALUES (?,?,?,?,'opening') RETURNING ticket",
+            params![id, request, input, manifest],
             |r| r.get(0),
         )?;
+        images::save(&tx, tx.last_insert_rowid(), images)?;
         tx.commit()?;
         Ok(Start::Ready {
             ticket: Ticket(ticket),
@@ -108,17 +124,26 @@ impl ExecutionStore for SqliteStore {
         let claim = tx.query_row(
             "UPDATE turns SET phase='opening',ticket=lower(hex(randomblob(16)))
              WHERE seq=(SELECT seq FROM turns WHERE session=? AND phase='queued' ORDER BY seq LIMIT 1)
-             RETURNING ticket,request,input",
+             RETURNING ticket,request,input,seq,images",
             [id],
-            |r| Ok(Claim {
-                ticket: Ticket(r.get(0)?),
-                request: r.get(1)?,
-                input: r.get(2)?,
-                resume,
-            }),
+            |r| Ok((
+                Ticket(r.get(0)?), r.get(1)?, r.get(2)?,
+                r.get::<_, i64>(3)?, r.get::<_, String>(4)?,
+            )),
         ).optional()?;
+        let Some((ticket, request, input, seq, manifest)) = claim else {
+            return Ok(None);
+        };
+        let images = images::load(&tx, seq, &manifest)?;
+        let claim = Claim {
+            ticket,
+            request,
+            input,
+            resume,
+            images,
+        };
         tx.commit()?;
-        Ok(claim)
+        Ok(Some(claim))
     }
 
     fn bind(&mut self, ticket: &Ticket, thread: &str) -> Result<()> {
@@ -182,16 +207,25 @@ impl ExecutionStore for SqliteStore {
 }
 
 impl ConversationStore for SqliteStore {
-    fn enqueue(&mut self, key: &Key, runtime: &str, request: &str, input: &str) -> Result<State> {
+    fn enqueue(
+        &mut self,
+        key: &Key,
+        runtime: &str,
+        request: &str,
+        input: &str,
+        images: &[crate::Image],
+    ) -> Result<State> {
+        let manifest = images::manifest(images)?;
         let tx = transaction(&mut self.0)?;
         let (id, _) = ensure_session(&tx, key, runtime)?;
-        if let Some(state) = prior(&tx, id, request, input)? {
+        if let Some(state) = prior(&tx, id, request, input, &manifest)? {
             return Ok(state);
         }
         tx.execute(
-            "INSERT INTO turns(session,request,input,phase,durable) VALUES (?,?,?,'queued',1)",
-            params![id, request, input],
+            "INSERT INTO turns(session,request,input,images,phase,durable) VALUES (?,?,?,?,'queued',1)",
+            params![id, request, input, manifest],
         )?;
+        images::save(&tx, tx.last_insert_rowid(), images)?;
         tx.commit()?;
         Ok(State::Queued)
     }
@@ -274,12 +308,19 @@ impl ConversationStore for SqliteStore {
 
     fn history(&self, key: &Key) -> Result<Vec<Turn>> {
         let mut stmt = self.0.prepare(
-            "SELECT request,input,output FROM turns t JOIN sessions s ON s.id=t.session
+            "SELECT request,input,output,images FROM turns t JOIN sessions s ON s.id=t.session
              WHERE workspace=? AND principal=? AND channel=? AND name=? AND phase='done' ORDER BY seq",
         )?;
         Ok(stmt
             .query_map(key.parts(), |r| {
                 Ok(Turn {
+                    images: serde_json::from_str(&r.get::<_, String>(3)?).map_err(|err| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            3,
+                            rusqlite::types::Type::Text,
+                            Box::new(err),
+                        )
+                    })?,
                     request: r.get(0)?,
                     input: r.get(1)?,
                     output: r.get(2)?,

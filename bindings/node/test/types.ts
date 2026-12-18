@@ -57,3 +57,10 @@ db.run({
     backoffMs: 100, maxBackoffMs: 500, tokens: { total: 100, perAttempt: 50 },
   },
 })
+db.run({
+  op: 'ask', key, profile: 'a', engine, request: 'img', input: 'Read',
+  images: [{ mimeType:'image/png', data:'base64' }],
+}, undefined, {
+  onEvent: event => { const request: string = event.request },
+  onPermission: async permission => permission.options.find(o=>o.kind==='reject_once')?.optionId ?? null,
+})

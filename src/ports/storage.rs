@@ -6,7 +6,14 @@ use crate::{
 /// Reserve before opening, bind the exact thread before dispatch, and never expire sent turns.
 /// Reclaiming an opening turn must invalidate its old ticket. No transaction spans a model call.
 pub trait ExecutionStore {
-    fn begin(&mut self, key: &Key, runtime: &str, request: &str, input: &str) -> Result<Start>;
+    fn begin(
+        &mut self,
+        key: &Key,
+        runtime: &str,
+        request: &str,
+        input: &str,
+        images: &[crate::Image],
+    ) -> Result<Start>;
     fn claim_next(&mut self, key: &Key, runtime: &str) -> Result<Option<Claim>>;
     fn bind(&mut self, ticket: &Ticket, thread: &str) -> Result<()>;
     fn complete(&mut self, ticket: &Ticket, output: &str) -> Result<()>;
@@ -17,7 +24,14 @@ pub trait ExecutionStore {
 /// Queue and history share the execution ledger. Requests are unique per key, including
 /// terminal receipts. A direct call must never skip an earlier queued request.
 pub trait ConversationStore {
-    fn enqueue(&mut self, key: &Key, runtime: &str, request: &str, input: &str) -> Result<State>;
+    fn enqueue(
+        &mut self,
+        key: &Key,
+        runtime: &str,
+        request: &str,
+        input: &str,
+        images: &[crate::Image],
+    ) -> Result<State>;
     fn pending(&self, key: &Key) -> Result<Option<Pending>>;
     fn abandon(&mut self, ticket: &Ticket) -> Result<()>;
     fn cancel_queued(&mut self, key: &Key, request: &str) -> Result<()>;

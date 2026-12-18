@@ -97,6 +97,60 @@ class HarnessTests(unittest.TestCase):
         self.assertTrue(self.db.run(dict(delete, revision=2)))
         self.assertIsNone(self.db.run(query))
 
+    def test_interactive_turn_and_queued_image(self):
+        events = []
+
+        def approve(permission):
+            self.assertEqual(permission["request"], "verify")
+            self.assertTrue(any(event["text"] == "before:" for event in events))
+            return "yes"
+
+        result = self.db.run(
+            {
+                "op": "ask",
+                "key": self.key,
+                "engine": self.engine,
+                "profile": "local",
+                "request": "verify",
+                "input": "approve",
+            },
+            on_event=events.append,
+            on_permission=approve,
+        )
+        self.assertEqual(result, "before:yes")
+        self.assertEqual(events[-1]["kind"], "turn_ended")
+        gif = {
+            "mimeType": "image/gif",
+            "data": "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==",
+        }
+        with self.db.share_acp(self.opts) as bridge:
+            bridge.run(
+                {
+                    "op": "enqueue",
+                    "key": self.key,
+                    "request": "photo",
+                    "input": "",
+                    "images": [gif],
+                }
+            )
+            events.clear()
+            turn = bridge.run(
+                {"op": "runNext", "key": self.key}, on_event=events.append
+            )
+            self.assertEqual(turn["output"], gif["data"])
+            self.assertEqual(turn["images"][0]["mimeType"], gif["mimeType"])
+            self.assertTrue(all(e["request"] == "photo" for e in events))
+            denied = bridge.run(
+                {
+                    "op": "ask",
+                    "key": self.key,
+                    "request": "decline",
+                    "input": "approve",
+                },
+                on_permission=lambda p: "no",
+            )
+            self.assertEqual(denied, "before:no")
+
     def test_closed_bridge_and_scope(self):
         with self.db.share_acp(self.opts) as bridge:
             with self.assertRaisesRegex(RuntimeError, "denied"):

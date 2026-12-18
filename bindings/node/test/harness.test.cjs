@@ -292,3 +292,123 @@ test('workflow reservations and backoff are durable across native handles', asyn
   await assert.rejects(other.run({ op: 'claimStep', ...job }), /retry deferred/)
   await assert.rejects(other.run({ op: 'startWorkflow', ...job, steps }), /different plan/)
 })
+
+const image = {
+  mimeType: 'image/png',
+  data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+}
+
+test('queued image survives reopen and cannot be replayed as text', async (t) => {
+  const { db, dir, key, agent } = setup(t)
+  const prompt = { ...agent, request: 'page', input: 'photo', images: [image] }
+  await db.run({ op: 'enqueue', ...prompt })
+  const reopened = new Harness(join(dir, 'db'))
+  const turn = await reopened.run({ op: 'runNext', ...agent })
+  assert.equal(turn.output, image.data)
+  assert.equal(turn.images[0].mimeType, image.mimeType)
+  assert.equal(turn.images[0].sha256.length, 64)
+  assert.equal(turn.images[0].data, undefined)
+  assert.deepEqual((await db.run({ op: 'history', key }))[0].images, turn.images)
+  assert.equal(await db.run({ op: 'ask', ...prompt }), image.data)
+  await assert.rejects(db.run({ op: 'ask', ...prompt, images: [] }), /different input/)
+  await assert.rejects(db.run({ op: 'ask', ...prompt, request: 'bad', images: [{ ...image, mimeType: 'image/jpeg' }] }))
+  assert.equal(await db.run({ op: 'status', key, request: 'bad' }), null)
+})
+
+test('live events arrive before approval and completed replay emits no events', { timeout: 12000 }, async (t) => {
+  const { db, agent } = setup(t)
+  const command = { op: 'ask', ...agent, request: 'approval', input: 'approve' }
+  const events = []
+  const hooks = {
+    onEvent: e => events.push(e),
+    onPermission: async p => {
+      assert.equal(p.request, 'approval')
+      assert.equal(p.toolCall.title, 'Review')
+      assert.ok(events.some(e => e.kind === 'text_delta' && e.text === 'before:'))
+      return 'yes'
+    },
+    permissionTimeoutMs: 1500,
+  }
+  assert.equal(await db.run(command, undefined, hooks), 'before:yes')
+  assert.ok(events.some(e => e.kind === 'turn_started'))
+  assert.ok(events.some(e => e.kind === 'turn_ended'))
+  assert.equal(events.filter(e => e.kind === 'text_delta').map(e => e.text).join(''), 'before:yes')
+  events.length = 0
+  assert.equal(await db.run(command, undefined, hooks), 'before:yes')
+  assert.deepEqual(events, [])
+})
+
+test('shared approvals are scoped, one-time, and expire without blocking other sessions', { timeout: 14000 }, async (t) => {
+  const { db, agent, key } = setup(t)
+  const { workspace, principal } = key
+  const shared = db.shareAcp({ workspace, principal, engine: agent.engine, profile: agent.profile })
+  t.after(() => shared.close())
+  const command = (name) => ({op: 'ask', key: {...key,name}, request:name, input:'approve'})
+  let release
+  const decision = new Promise(resolve => { release = resolve })
+  let entered
+  const prompt = new Promise(resolve => { entered = resolve })
+  const first = shared.run(command('first'), undefined, {
+    permissionTimeoutMs: 4000,
+    onPermission(p) {
+      assert.equal(p.request, 'first')
+      entered()
+      return decision
+    },
+  })
+  await prompt
+  assert.equal(await shared.run(command('other'), undefined, { onPermission: () => 'no' }), 'before:no')
+  release('yes')
+  assert.equal(await first, 'before:yes')
+  assert.equal(await shared.run(command('closed')), 'before:denied')
+  assert.equal(await shared.run(command('forged'), undefined, { onPermission: () => 'invalid' }), 'before:denied')
+  assert.equal(await shared.run(command('timeout'), undefined, {
+    permissionTimeoutMs: 50, onPermission: () => new Promise(() => {}),
+  }), 'before:denied')
+})
+
+test('image-only shared ask supports multiple snapshots in order', async (t) => {
+  const { db, agent, key } = setup(t)
+  const shared = db.shareAcp({ workspace:key.workspace, principal:key.principal, engine:agent.engine, profile:agent.profile })
+  t.after(() => shared.close())
+  const gif = {mimeType:'image/gif',data:'R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='}
+  const cmd={op:'ask', key, request:'images',input:'', images:[image,gif]}
+  assert.equal(await shared.run(cmd), image.data + '|' + gif.data)
+  await assert.rejects(shared.run({...cmd,images:[gif,image]}), /different input/)
+})
+
+test('live stream delivers tool, usage, and partial text before confirmed cancellation', {timeout:12000}, async t => {
+  const {db,agent,key} = setup(t)
+  const controller = new AbortController()
+  const events=[]
+  await assert.rejects(db.run({op:'ask',...agent,request:'cancel',input:'stream'},controller.signal,{
+    onEvent(e){
+      events.push(e)
+      if(e.text==='partial') controller.abort()
+    },
+  }), /cancelled/)
+  assert.ok(events.some(e=>e.kind==='tool_call'), JSON.stringify(events))
+  assert.ok(events.some(e=>e.kind==='tool_call_update'), JSON.stringify(events))
+  assert.ok(events.some(e=>e.kind==='usage' && e.data), JSON.stringify(events))
+  assert.ok(events.some(e=>e.kind==='cancelled'), JSON.stringify(events))
+  assert.deepEqual(await db.run({op:'history',key}),[])
+  assert.equal((await db.run({op:'status',key,request:'cancel'})).kind,'cancelled')
+})
+
+test('late approvals cannot authorize the following request', {timeout:12000}, async t => {
+  const {db,agent} = setup(t)
+  let stale
+  const ask = (request, hooks) => db.run({op:'ask', ...agent,request,input:'approve'},undefined,hooks)
+  assert.equal(await ask('expired', {
+    onPermission: () => new Promise(resolve => { stale=resolve }),
+    permissionTimeoutMs: 150,
+  }), 'before:denied')
+  assert.equal(await ask('next', {
+    onPermission: async p => {
+      assert.deepEqual(p.key,agent.key)
+      stale('yes')
+      await delay(20)
+      return 'no'
+    },
+  }), 'before:no')
+})

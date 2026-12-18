@@ -1,10 +1,11 @@
 [package]
 name = "agent-harness-host"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 publish = false
 
 [dependencies]
+base64 = "0.22.1"
 agent-harness = { path = "../..", features = ["acp"] }
 agentpools-acp-engine = "=0.2.0"
 serde = { version = "1", features = ["derive"] }

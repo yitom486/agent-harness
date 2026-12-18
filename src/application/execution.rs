@@ -13,7 +13,7 @@ impl<S: ExecutionStore> Harness<S> {
         input: &str,
         runtime: &R,
     ) -> Result<String, R::Error> {
-        self.ask_observed(key, request, input, runtime)
+        self.ask_observed(key, request, input, &[], runtime)
             .map(|(answer, _)| answer)
     }
 
@@ -22,16 +22,18 @@ impl<S: ExecutionStore> Harness<S> {
         key: &Key,
         request: &str,
         input: &str,
+        images: &[crate::Image],
         runtime: &R,
     ) -> Result<(String, &'static str), R::Error> {
         runtime.check_cancelled()?;
-        let claim = match self.begin(key, runtime.profile(), request, input)? {
+        let claim = match self.begin_with_images(key, runtime.profile(), request, input, images)? {
             Start::Replay { output } => return Ok((output, "replayed")),
             Start::Ready { ticket, resume } => Claim {
                 ticket,
                 resume,
                 request: request.into(),
                 input: input.into(),
+                images: images.to_vec(),
             },
         };
         Ok((self.dispatch(claim, runtime)?.output, "completed"))
@@ -58,16 +60,17 @@ impl<S: ExecutionStore> Harness<S> {
     }
 
     fn dispatch<R: Runtime>(&mut self, claim: Claim, runtime: &R) -> Result<Turn, R::Error> {
+        let mut session = match runtime.open_turn(&claim) {
+            Ok(session) => session,
+            Err(error) => return self.release_unsent(&claim.ticket, error),
+        };
         let Claim {
             ticket,
-            resume,
             request,
             input,
+            images,
+            ..
         } = claim;
-        let mut session = match runtime.open(resume.as_deref()) {
-            Ok(session) => session,
-            Err(error) => return self.release_unsent(&ticket, error),
-        };
         if let Err(error) = runtime.check_cancelled() {
             session.close()?;
             return self.release_unsent(&ticket, error);
@@ -91,6 +94,7 @@ impl<S: ExecutionStore> Harness<S> {
         };
         self.complete(&ticket, &output)?;
         Ok(Turn {
+            images: images.iter().map(|i| i.info().clone()).collect(),
             request,
             input,
             output,

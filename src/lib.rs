@@ -2,6 +2,8 @@
 mod adapters;
 mod application;
 mod domain;
+mod image;
+pub use image::{Image, ImageRef, MAX_IMAGE_BYTES, MAX_IMAGES};
 pub mod memory;
 mod policy;
 pub mod ports;

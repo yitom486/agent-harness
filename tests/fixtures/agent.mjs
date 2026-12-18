@@ -7,12 +7,32 @@ const dir = process.argv[2]
 const send = (packet) => console.log(JSON.stringify({ jsonrpc: '2.0', ...packet }))
 const sessions = new Map()
 const pending = new Map()
+const approvals = new Map()
+const chunk = (sessionId, text) =>
+  send({
+    method: 'session/update',
+    params: {
+      sessionId,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text },
+      },
+    },
+  })
 appendFileSync(
   join(dir, 'processes'),
   JSON.stringify({ bridge: process.ppid, agent: process.pid }) + '\n',
 )
 for await (const line of createInterface({ input: process.stdin })) {
-  const { id, method, params } = JSON.parse(line)
+  const { id, method, params, result } = JSON.parse(line)
+  if (!method && approvals.has(id)) {
+    const { sessionId, prompt } = approvals.get(id)
+    approvals.delete(id)
+    const selection = result?.outcome?.optionId
+    chunk(sessionId, selection ?? 'denied')
+    send({ id: prompt, result: { stopReason: 'end_turn' } })
+    continue
+  }
   const sessionId = method === 'session/new' ? randomUUID() : params?.sessionId
   const waiting = pending.get(sessionId)
   if (method === 'session/cancel' && waiting) {
@@ -31,6 +51,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         protocolVersion: 1,
         agentCapabilities: {
           loadSession: true,
+          promptCapabilities: { image: true },
           ...(process.argv[3] === 'ptc'
             ? { _meta: { toolsMode: { values: ['native', 'ptc'] } } }
             : {}),
@@ -58,7 +79,58 @@ for await (const line of createInterface({ input: process.stdin })) {
     case 'session/prompt': {
       const messages = sessions.get(sessionId)
       if (!messages) throw new Error('wrong session')
-      const text = params.prompt.find((block) => block.type === 'text').text
+      const text = params.prompt.find((block) => block.type === 'text')?.text
+      if (text === 'photo' || text === undefined) {
+        chunk(
+          sessionId,
+          params.prompt
+            .filter((b) => b.type === 'image')
+            .map((b) => b.data)
+            .join('|') || 'missing',
+        )
+        reply({ stopReason: 'end_turn' })
+        break
+      }
+      if (text === 'stream') {
+        for (const update of [
+          {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'lookup',
+            status: 'pending',
+            title: 'Lookup',
+            kind: 'read',
+          },
+          { sessionUpdate: 'tool_call_update', toolCallId: 'lookup', status: 'completed' },
+          { sessionUpdate: 'usage_update', used: 12, size: 1024 },
+        ])
+          send({ method: 'session/update', params: { sessionId, update } })
+        chunk(sessionId, 'partial')
+        pending.set(sessionId, { id, reason: 'cancelled' })
+        break
+      }
+      if (text === 'approve') {
+        chunk(sessionId, 'before:')
+        const permissionId = randomUUID()
+        approvals.set(permissionId, { sessionId, prompt: id })
+        send({
+          id: permissionId,
+          method: 'session/request_permission',
+          params: {
+            sessionId,
+            toolCall: {
+              toolCallId: permissionId,
+              title: 'Review',
+              kind: 'read',
+              status: 'pending',
+            },
+            options: [
+              { optionId: 'yes', kind: 'allow_once', name: 'Allow once' },
+              { optionId: 'no', kind: 'reject_once', name: 'Reject once' },
+            ],
+          },
+        })
+        break
+      }
       if (text === 'wait' || text === 'late') {
         pending.set(sessionId, { id, reason: text === 'wait' ? 'cancelled' : 'end_turn' })
         writeFileSync(join(dir, 'waiting'), 'ready')

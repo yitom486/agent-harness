@@ -3,6 +3,7 @@
 import json
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
 
 from . import _native
@@ -15,13 +16,57 @@ def _encode(value: dict) -> str:
     return json.dumps(value, allow_nan=False, ensure_ascii=False)
 
 
+def _invoke(start, token, on_event, on_permission, timeout):
+    if on_event is None and on_permission is None:
+        return json.loads(start(None))
+    live = _native.Live(timeout if on_permission is not None else 0)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        result = worker.submit(start, live)
+        try:
+            while True:
+                finished = result.done()
+                raw = live.next_event()
+                if raw is None:
+                    if finished:
+                        return json.loads(result.result())
+                    continue
+                event = json.loads(raw)
+                if event["kind"] == "permission":
+                    if not finished and on_permission is not None:
+                        data = event["data"]
+                        option = on_permission(dict(data, request=event["request"]))
+                        live.respond(
+                            data["id"], option if isinstance(option, str) else None
+                        )
+                elif on_event is not None:
+                    on_event(event)
+        except BaseException:
+            if not result.done():
+                token.cancel()
+            raise
+
+
 class Harness:
     def __init__(self, path: str | os.PathLike[str]):
         self._path = os.fspath(path)
 
-    def run(self, command: dict, token: Cancellation | None = None):
-        return json.loads(
-            _native.execute(self._path, _encode(command), token or Cancellation())
+    def run(
+        self,
+        command: dict,
+        token: Cancellation | None = None,
+        *,
+        on_event=None,
+        on_permission=None,
+        permission_timeout_ms=30000,
+    ):
+        payload = _encode(command)
+        token = token or Cancellation()
+        return _invoke(
+            lambda live: _native.execute(self._path, payload, token, live),
+            token,
+            on_event,
+            on_permission,
+            permission_timeout_ms,
         )
 
     def share_acp(self, options: dict) -> "SharedAcp":
@@ -37,7 +82,15 @@ class SharedAcp(AbstractContextManager):
         self._active = {}
         self._closing = False
 
-    def run(self, command: dict, token: Cancellation | None = None):
+    def run(
+        self,
+        command: dict,
+        token: Cancellation | None = None,
+        *,
+        on_event=None,
+        on_permission=None,
+        permission_timeout_ms=30000,
+    ):
         payload = _encode(command)
         ticket = object()
         token = token or Cancellation()
@@ -46,7 +99,13 @@ class SharedAcp(AbstractContextManager):
                 raise RuntimeError("shared bridge closed")
             self._active[ticket] = token
         try:
-            return json.loads(self._bridge.execute(payload, token))
+            return _invoke(
+                lambda live: self._bridge.execute(payload, token, live),
+                token,
+                on_event,
+                on_permission,
+                permission_timeout_ms,
+            )
         finally:
             with self._condition:
                 del self._active[ticket]

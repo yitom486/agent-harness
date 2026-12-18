@@ -1,5 +1,40 @@
 //! Native host API. No network listener or application daemon.
-pub use agent_harness::acp::{CancellationToken, SharedAcp};
+pub use agent_harness::acp::{CancellationToken, Events, Interaction, SharedAcp, interaction};
+use agent_harness::{
+    Image, MAX_IMAGE_BYTES, MAX_IMAGES,
+    acp::{Control, Prompt},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImageInput {
+    mime_type: String,
+    data: String,
+}
+
+fn decode(images: Vec<ImageInput>) -> Result<Vec<Image>, Failure> {
+    if images.len() > MAX_IMAGES {
+        return Err("too many images".into());
+    }
+    let mut remaining = 2 * MAX_IMAGE_BYTES;
+    images
+        .into_iter()
+        .map(|part| {
+            if part.data.len() > MAX_IMAGE_BYTES.min(remaining).div_ceil(3) * 4 {
+                return Err("image too large".into());
+            }
+            let data = STANDARD
+                .decode(part.data)
+                .map_err(|_| "invalid image encoding")?;
+            remaining = remaining
+                .checked_sub(data.len())
+                .ok_or("image budget exceeded")?;
+            Ok(Image::new(&part.mime_type, data)?)
+        })
+        .collect()
+}
+
 use agent_harness::{
     Channel, Harness, Key, Step, StepAction, Task, Ticket, WorkflowPolicy, acp::AcpEngineConfig,
 };
@@ -65,6 +100,8 @@ pub enum Command {
         profile: String,
         request: String,
         input: String,
+        #[serde(default)]
+        images: Vec<ImageInput>,
         engine: Box<AcpEngineAgentOptions>,
     },
     Enqueue {
@@ -72,6 +109,8 @@ pub enum Command {
         profile: String,
         request: String,
         input: String,
+        #[serde(default)]
+        images: Vec<ImageInput>,
         engine: Box<AcpEngineAgentOptions>,
     },
     RunNext {
@@ -183,21 +222,28 @@ fn encode(value: impl Serialize) -> std::result::Result<String, Failure> {
 }
 
 impl Command {
-    pub fn execute(self, path: &str, cancel: &CancellationToken) -> Result<String, Failure> {
+    pub fn execute(
+        self,
+        path: &str,
+        cancel: &CancellationToken,
+        interaction: Option<Interaction>,
+    ) -> Result<String, Failure> {
         if !std::path::Path::new(path).is_absolute() || path.contains('\0') {
             return Err("an absolute database path is required".into());
         }
         if cancel.is_cancelled() {
             return Err("cancelled before execution".into());
         }
-        self.run(&mut Harness::open(path)?, cancel)
+        self.run(
+            &mut Harness::open(path)?,
+            Control {
+                cancel,
+                interaction,
+            },
+        )
     }
 
-    fn run(
-        self,
-        db: &mut Harness,
-        cancel: &CancellationToken,
-    ) -> std::result::Result<String, Failure> {
+    fn run(self, db: &mut Harness, control: Control<'_>) -> std::result::Result<String, Failure> {
         use Command::*;
         match self {
             StartGraph {
@@ -236,33 +282,41 @@ impl Command {
                 profile,
                 request,
                 input,
+                images,
                 engine,
-            } => encode(db.ask_acp(
+            } => encode(db.ask_acp_with(
                 &key,
                 &profile,
                 &request,
-                &input,
+                Prompt {
+                    text: &input,
+                    images: &decode(images)?,
+                },
                 &engine_config(*engine)?,
-                cancel,
+                control,
             )?),
             Enqueue {
                 key,
                 profile,
                 request,
                 input,
+                images,
                 engine,
-            } => encode(db.enqueue_acp(
+            } => encode(db.enqueue_acp_prompt(
                 &key,
                 &profile,
                 &request,
-                &input,
+                Prompt {
+                    text: &input,
+                    images: &decode(images)?,
+                },
                 &engine_config(*engine)?,
             )?),
             RunNext {
                 key,
                 profile,
                 engine,
-            } => encode(db.run_next_acp(&key, &profile, &engine_config(*engine)?, cancel)?),
+            } => encode(db.run_next_acp_with(&key, &profile, &engine_config(*engine)?, control)?),
             Status { key, request } => encode(db.status(&key, &request)?),
             CancelQueued { key, request } => encode(db.cancel_queued(&key, &request)?),
             Pending { key } => encode(db.pending(&key)?),
@@ -347,11 +401,15 @@ pub enum Operation {
         key: Key,
         request: String,
         input: String,
+        #[serde(default)]
+        images: Vec<ImageInput>,
     },
     Enqueue {
         key: Key,
         request: String,
         input: String,
+        #[serde(default)]
+        images: Vec<ImageInput>,
     },
     RunNext {
         key: Key,
@@ -378,7 +436,12 @@ impl Operation {
         self,
         owner: &SharedAcp,
         token: &CancellationToken,
+        interaction: Option<Interaction>,
     ) -> std::result::Result<String, Failure> {
+        let control = Control {
+            cancel: token,
+            interaction,
+        };
         if token.is_cancelled() {
             return Err("cancelled before execution".into());
         }
@@ -387,13 +450,30 @@ impl Operation {
                 key,
                 request,
                 input,
-            } => encode(owner.ask(&key, &request, &input, token)?),
+                images,
+            } => encode(owner.ask_with(
+                &key,
+                &request,
+                Prompt {
+                    text: &input,
+                    images: &decode(images)?,
+                },
+                control,
+            )?),
             Self::Enqueue {
                 key,
                 request,
                 input,
-            } => encode(owner.enqueue(&key, &request, &input)?),
-            Self::RunNext { key } => encode(owner.run_next(&key, token)?),
+                images,
+            } => encode(owner.enqueue_prompt(
+                &key,
+                &request,
+                Prompt {
+                    text: &input,
+                    images: &decode(images)?,
+                },
+            )?),
+            Self::RunNext { key } => encode(owner.run_next_with(&key, control)?),
         }
     }
 }

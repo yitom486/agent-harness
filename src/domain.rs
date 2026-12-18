@@ -93,6 +93,8 @@ pub struct Pending {
 
 #[derive(Debug, Serialize)]
 pub struct Turn {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::ImageRef>,
     pub request: String,
     pub input: String,
     pub output: String,
@@ -124,6 +126,8 @@ pub enum State {
 
 #[derive(Debug, Serialize)]
 pub struct Claim {
+    #[serde(skip)]
+    pub images: Vec<crate::Image>,
     pub ticket: Ticket,
     pub resume: Option<String>,
     pub request: String,

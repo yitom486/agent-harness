@@ -1,8 +1,11 @@
-use agent_harness_host::{CancellationToken, Command, Operation, Options, SharedAcp};
+use agent_harness_host::{
+    CancellationToken, Command, Events, Interaction, Operation, Options, SharedAcp, interaction,
+};
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
     prelude::*,
 };
+use std::{sync::Mutex, time::Duration};
 
 fn failed(error: impl std::fmt::Display) -> PyErr {
     PyRuntimeError::new_err(error.to_string())
@@ -23,17 +26,50 @@ impl Cancellation {
     }
 }
 
+#[pyclass(frozen)]
+struct Live {
+    live: Mutex<Option<Interaction>>,
+    events: Events,
+}
+
+#[pymethods]
+impl Live {
+    #[new]
+    fn new(timeout_ms: u32) -> Self {
+        let (live, events) = interaction(Duration::from_millis(timeout_ms.into()));
+        Self {
+            live: Mutex::new(Some(live)),
+            events,
+        }
+    }
+    fn next_event(&self, py: Python<'_>) -> Option<String> {
+        py.detach(|| {
+            self.events
+                .recv_timeout(Duration::from_millis(30))
+                .ok()
+                .map(|v| v.to_string())
+        })
+    }
+    fn respond(&self, id: &str, option: Option<String>) -> bool {
+        self.events.respond(id, option)
+    }
+}
+fn take(live: Option<&Live>) -> Option<Interaction> {
+    live.and_then(|handle| handle.live.lock().unwrap().take())
+}
+
 #[pyfunction]
 fn execute(
     py: Python<'_>,
     path: String,
     command: String,
     token: &Cancellation,
+    live: Option<&Live>,
 ) -> PyResult<String> {
     py.detach(|| {
         let op: Command = serde_json::from_str(&command)
             .map_err(|_| PyValueError::new_err("invalid harness command or agent configuration"))?;
-        op.execute(&path, &token.0).map_err(failed)
+        op.execute(&path, &token.0, take(live)).map_err(failed)
     })
 }
 
@@ -47,7 +83,13 @@ impl Bridge {
             .map_err(|_| PyValueError::new_err("invalid shared agent configuration"))?;
         Ok(Self(Some(opts.open(path).map_err(failed)?)))
     }
-    fn execute(&self, py: Python<'_>, command: String, token: &Cancellation) -> PyResult<String> {
+    fn execute(
+        &self,
+        py: Python<'_>,
+        command: String,
+        token: &Cancellation,
+        live: Option<&Live>,
+    ) -> PyResult<String> {
         let owner = self
             .0
             .as_ref()
@@ -55,7 +97,7 @@ impl Bridge {
         py.detach(|| {
             let op: Operation = serde_json::from_str(&command)
                 .map_err(|_| PyValueError::new_err("invalid shared command"))?;
-            op.run(owner, &token.0).map_err(failed)
+            op.run(owner, &token.0, take(live)).map_err(failed)
         })
     }
     fn close(&mut self, py: Python<'_>) {
@@ -68,5 +110,6 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(execute, module)?)?;
     module.add_class::<Cancellation>()?;
     module.add_class::<Bridge>()?;
+    module.add_class::<Live>()?;
     Ok(())
 }

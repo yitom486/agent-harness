@@ -13,6 +13,21 @@ counts = db.run({"op": "turnCounts", "key": key})
 
 `run` 使用同步调用，在 Rust 工作期间释放 GIL。Python 和 Node 使用相同的命令结构和数据库。可信宿主负责身份、数据库路径、引擎参数和恢复票据。禁止直接转发外部命令。取消由调用方创建 `Cancellation()`，传给 `run(command, token)`，在另一线程调用 `token.cancel()`，随后等待原调用结束。已经提交的数据库操作不会回滚。
 
+### 图片、流式事件与审批
+
+```python
+result = db.run(
+    {"op": "ask", "key": key, "profile": profile, "engine": engine,
+     "request": "page-1", "input": "请解释本页",
+     "images": [{"mimeType": "image/png", "data": png_base64}]},
+    on_event=render_event,
+    on_permission=ask_user,
+    permission_timeout_ms=30000,
+)
+```
+
+`images` 接受标准 Base64，不带 data URL 前缀。`enqueue` 同样支持图片，实时回调在领取时传给 `runNext`。共享句柄支持相同参数。同步回调在调用线程执行。宿主提供的 `ask_user` 应按当前会话展示操作与风险提示，返回本次选项 ID 或 `None`。无审批回调、超时或无效回复都不会授权。Rust 的审批超时不强行打断正在运行的 Python 函数，回调应自行设置等待上限。请在回调返回后关闭共享句柄。
+
 宿主通过 `remember` 保存笔记，用 `searchMemory`（可选 `allTerms`）和 `getMemory` 查询。结果中的 `author` 表示最近编辑者类别，`request` 和 `updatedRequest` 指向原始和最近编辑依据。纠错调用 `reviseMemory`，传入 `key`、已完成的 `request`、`id`、`revision` 和 `text`。按版本删除调用 `forgetRevision`，传入 `key`、`id` 和 `revision`。版本过期时纠错返回空值，删除返回假。宿主命令不可直接交给智能体，受限写入见[记忆与权限](../../README.md#记忆与权限)。
 
 已确认支持多个原生会话的智能体可用 `with db.share_acp(options) as bridge`。options 固定 workspace、principal、profile 和 engine。bridge 支持 ask、enqueue、runNext，不再接收 profile 或 engine。退出上下文时会拒绝新调用、取消并等待在途请求、释放桥接进程。Pi Native 使用普通的 `db.run`。

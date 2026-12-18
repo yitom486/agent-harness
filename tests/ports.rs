@@ -10,7 +10,14 @@ type Log = Rc<RefCell<Vec<&'static str>>>;
 
 struct Store(Log);
 impl ExecutionStore for Store {
-    fn begin(&mut self, _: &Key, _: &str, request: &str, _: &str) -> Result<Start> {
+    fn begin(
+        &mut self,
+        _: &Key,
+        _: &str,
+        request: &str,
+        _: &str,
+        _: &[agent_harness::Image],
+    ) -> Result<Start> {
         self.0.borrow_mut().push("reserve");
         if request == "cached" {
             return Ok(Start::Replay {

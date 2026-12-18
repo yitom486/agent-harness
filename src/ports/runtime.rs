@@ -14,6 +14,12 @@ pub trait Runtime {
     fn profile(&self) -> &str;
     fn check_cancelled(&self) -> Result<(), Self::Error>;
     /// Restore exactly the specified native thread, or fail before sending any prompt.
+    fn open_turn(&self, claim: &crate::Claim) -> Result<Self::Session, Self::Error> {
+        if !claim.images.is_empty() {
+            return Err(Error::Invalid.into());
+        }
+        self.open(claim.resume.as_deref())
+    }
     fn open(&self, resume: Option<&str>) -> Result<Self::Session, Self::Error>;
 }
 

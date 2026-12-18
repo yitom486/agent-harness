@@ -17,7 +17,31 @@ export type Engine = {
   mcpServers?: Record<string, unknown>[]
   timeouts?: { handshakeMs?: number; promptMs?: number; closeMs?: number; promptIdleMs?: number }
 }
-export type Turn = { request: string; input: string; output: string }
+export type ImageInput = { mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'; data: string }
+export type ImageRef = Pick<ImageInput, 'mimeType'> & { sha256: string; bytes: number }
+export type TurnEvent = {
+  kind: 'turn_started' | 'text_delta' | 'tool_call' | 'tool_call_update' | 'usage' | 'activity' | 'turn_ended' | 'cancelled'
+  request: string
+  atMs: number
+  text: string | null
+  detail: string | null
+  data: unknown
+}
+export type Permission = {
+  key: Key
+  id: string
+  request: string
+  toolCall: Record<string, unknown>
+  options: Array<{ optionId: string; name: string; kind: 'allow_once' | 'reject_once' }>
+  nonAutoApprovable: boolean | null
+  securityWarning: unknown
+}
+export type Hooks = {
+  onEvent?: (event: TurnEvent) => void
+  onPermission?: (permission: Permission) => string | null | Promise<string | null>
+  permissionTimeoutMs?: number
+}
+export type Turn = { images?: ImageRef[]; request: string; input: string; output: string }
 export type Memory = Pick<Key, 'name' | 'channel'> & {
   id: string
   text: string
@@ -41,7 +65,7 @@ export type Unfinished = {
 }
 type Scoped = { key: Key }
 type Agent = Scoped & { profile: string; engine: Engine }
-type Prompt = Agent & { request: string; input: string }
+type Prompt = Agent & { request: string; input: string; images?: ImageInput[] }
 type Tool = Scoped & { server: string; tool: string }
 
 export type TurnCounts = Record<State['kind'], number>
@@ -139,7 +163,7 @@ export type SharedCommand = {
 
 /** Owns one bridge for a verified multi-session agent. Always await close(). */
 export interface SharedAcp {
-  run<C extends SharedCommand>(command: C, signal?: AbortSignal): Promise<Operations[C['op']][1]>
+  run<C extends SharedCommand>(command: C, signal?: AbortSignal, hooks?: Hooks): Promise<Operations[C['op']][1]>
   close(): Promise<void>
 }
 
@@ -147,5 +171,5 @@ export interface SharedAcp {
 export class Harness {
   constructor(absoluteDatabasePath: string)
   shareAcp(options: SharedOptions): SharedAcp
-  run<C extends Command>(command: C, signal?: AbortSignal): Promise<Operations[C['op']][1]>
+  run<C extends Command>(command: C, signal?: AbortSignal, hooks?: Hooks): Promise<Operations[C['op']][1]>
 }

@@ -34,6 +34,7 @@ impl NativeShared {
         Ok(AsyncTask::new(SharedTask {
             work: Some((owner, action)),
             token: call.token.clone(),
+            live: call.live.lock().unwrap().take(),
         }))
     }
     #[napi]
@@ -43,6 +44,7 @@ impl NativeShared {
 }
 
 pub struct SharedTask {
+    live: Option<agent_harness_host::Interaction>,
     work: Option<(Arc<SharedAcp>, Operation)>,
     token: CancellationToken,
 }
@@ -55,7 +57,7 @@ impl Task for SharedTask {
             .take()
             .ok_or_else(|| Error::from_reason("command already executed"))?;
         action
-            .run(&owner, &self.token)
+            .run(&owner, &self.token, self.live.take())
             .map_err(|e| Error::from_reason(e.to_string()))
     }
     fn resolve(&mut self, _: Env, output: String) -> Result<String> {

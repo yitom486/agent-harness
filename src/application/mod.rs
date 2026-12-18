@@ -22,10 +22,17 @@ impl<S> Harness<S> {
     }
 }
 
-fn validate_request(key: &Key, profile: &str, request: &str, input: &str) -> Result<()> {
+fn validate_request(
+    key: &Key,
+    profile: &str,
+    request: &str,
+    input: &str,
+    images: &[crate::Image],
+) -> Result<()> {
     validate(&key.parts())?;
     validate(&[profile, request])?;
-    if input.trim().is_empty() {
+    crate::image::validate_images(images)?;
+    if input.trim().is_empty() && images.is_empty() {
         return Err(Error::Invalid);
     }
     Ok(())
@@ -34,8 +41,19 @@ fn validate_request(key: &Key, profile: &str, request: &str, input: &str) -> Res
 impl<S: ExecutionStore> Harness<S> {
     /// Reserve a direct turn, or replay its completed receipt.
     pub fn begin(&mut self, key: &Key, runtime: &str, request: &str, input: &str) -> Result<Start> {
-        validate_request(key, runtime, request, input)?;
-        self.store.begin(key, runtime, request, input)
+        self.begin_with_images(key, runtime, request, input, &[])
+    }
+
+    pub fn begin_with_images(
+        &mut self,
+        key: &Key,
+        runtime: &str,
+        request: &str,
+        input: &str,
+        images: &[crate::Image],
+    ) -> Result<Start> {
+        validate_request(key, runtime, request, input, images)?;
+        self.store.begin(key, runtime, request, input, images)
     }
 
     /// Claim one queued request. Never take over a live or ambiguous dispatch by timeout.
@@ -76,8 +94,19 @@ impl<S: ConversationStore> Harness<S> {
         request: &str,
         input: &str,
     ) -> Result<State> {
-        validate_request(key, runtime, request, input)?;
-        self.store.enqueue(key, runtime, request, input)
+        self.enqueue_with_images(key, runtime, request, input, &[])
+    }
+
+    pub fn enqueue_with_images(
+        &mut self,
+        key: &Key,
+        runtime: &str,
+        request: &str,
+        input: &str,
+        images: &[crate::Image],
+    ) -> Result<State> {
+        validate_request(key, runtime, request, input, images)?;
+        self.store.enqueue(key, runtime, request, input, images)
     }
 
     pub fn pending(&self, key: &Key) -> Result<Option<Pending>> {

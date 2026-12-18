@@ -10,7 +10,33 @@ pub use agentpools_acp_engine::AcpEngineConfig;
 use agentpools_acp_engine::{
     AcpEngineBackend, AcpEngineError, AcpEnginePrompt, AcpEngineResponse, SharedAcpEngineBackend,
 };
+mod live;
 mod shared;
+use crate::Image;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use live::Gate;
+pub use live::{Events, Interaction, interaction};
+use std::sync::Arc;
+
+pub struct Prompt<'a> {
+    pub text: &'a str,
+    pub images: &'a [Image],
+}
+
+pub struct Control<'a> {
+    pub cancel: &'a CancellationToken,
+    pub interaction: Option<Interaction>,
+}
+
+impl<'a> From<&'a CancellationToken> for Control<'a> {
+    fn from(cancel: &'a CancellationToken) -> Self {
+        Self {
+            cancel,
+            interaction: None,
+        }
+    }
+}
+
 pub use shared::SharedAcp;
 type Session = Box<dyn AgentSession<AcpEnginePrompt, AcpEngineResponse, AcpEngineError>>;
 
@@ -23,9 +49,18 @@ impl Route<'_> {
     fn open(
         &self,
         resume: Option<String>,
+        gate: Option<Arc<Gate>>,
         cancel: &CancellationToken,
     ) -> Result<(String, Session), AcpEngineError> {
         let mut cfg = self.config.clone();
+        if let Some(gate) = gate {
+            if cfg.permission_handler.is_some() || cfg.auto_approve_permissions {
+                return Err(AcpEngineError::Protocol(
+                    "conflicting permission handlers".into(),
+                ));
+            }
+            cfg.permission_handler = Some(gate);
+        }
         cfg.ephemeral = false;
         cfg.restore_policy = resume.as_ref().map(|_| "restore-only".into());
         cfg.resume_session_id = resume;
@@ -67,14 +102,20 @@ fn runtime(config: &AcpEngineConfig, profile: &str) -> Result<String, Error> {
 }
 
 struct AcpRuntime<'a> {
+    key: &'a Key,
     route: Route<'a>,
     profile: String,
+    live: Option<Arc<Interaction>>,
     cancel: &'a CancellationToken,
 }
 
 struct AcpSession {
     id: String,
     session: Session,
+    gate: Option<Arc<Gate>>,
+    request: String,
+    images: Vec<Image>,
+    timeout: std::time::Duration,
     cancel: CancellationToken,
 }
 
@@ -107,14 +148,31 @@ impl ports::Runtime for AcpRuntime<'_> {
         }
     }
 
+    fn open_turn(&self, claim: &crate::Claim) -> Result<AcpSession, AcpError> {
+        let mut session = self.open(claim.resume.as_deref())?;
+        session.request = claim.request.clone();
+        session.images = claim.images.clone();
+        Ok(session)
+    }
     fn open(&self, resume: Option<&str>) -> Result<AcpSession, AcpError> {
+        let gate = self.live.as_ref().map(|live| {
+            Arc::new(Gate::new(
+                live.clone(),
+                self.cancel.clone(),
+                self.key.clone(),
+            ))
+        });
         let (id, session) = self
             .route
-            .open(resume.map(str::to_owned), self.cancel)
+            .open(resume.map(str::to_owned), gate.clone(), self.cancel)
             .map_err(engine_failure)?;
         Ok(AcpSession {
             id,
             session,
+            gate,
+            request: String::new(),
+            images: Vec::new(),
+            timeout: self.route.config.prompt_timeout,
             cancel: self.cancel.clone(),
         })
     }
@@ -128,10 +186,20 @@ impl ports::Session for AcpSession {
     }
 
     fn run(&mut self, input: &str) -> Result<String, AcpError> {
-        let response = self
-            .session
-            .run(AcpEnginePrompt::text(input), &self.cancel)
-            .map_err(engine_failure)?;
+        let mut content = Vec::new();
+        if !input.is_empty() {
+            content.push(serde_json::json!({"type":"text","text":input}));
+        }
+        for image in &self.images {
+            content.push(serde_json::json!({"type":"image","mimeType":image.info().mime_type,"data":STANDARD.encode(image.bytes())}));
+        }
+        let prompt = AcpEnginePrompt::from_content(content);
+        let mut execute = |prompt| self.session.run(prompt, &self.cancel);
+        let response = match &self.gate {
+            Some(gate) => gate.run(&self.id, &self.request, self.timeout, prompt, execute),
+            None => execute(prompt),
+        }
+        .map_err(engine_failure)?;
         if response.stop_reason != "end_turn" {
             return Err(AcpError::Incomplete(response.stop_reason));
         }
@@ -154,7 +222,32 @@ impl<S: ConversationStore> Harness<S> {
         input: &str,
         config: &AcpEngineConfig,
     ) -> Result<State, Error> {
-        self.enqueue(key, &runtime(config, profile)?, request, input)
+        self.enqueue_acp_prompt(
+            key,
+            profile,
+            request,
+            Prompt {
+                text: input,
+                images: &[],
+            },
+            config,
+        )
+    }
+    pub fn enqueue_acp_prompt(
+        &mut self,
+        key: &Key,
+        profile: &str,
+        request: &str,
+        input: Prompt<'_>,
+        config: &AcpEngineConfig,
+    ) -> Result<State, Error> {
+        self.enqueue_with_images(
+            key,
+            &runtime(config, profile)?,
+            request,
+            input.text,
+            input.images,
+        )
     }
 }
 
@@ -167,6 +260,15 @@ impl<S: ExecutionStore> Harness<S> {
         config: &AcpEngineConfig,
         cancel: &CancellationToken,
     ) -> Result<Option<Turn>, AcpError> {
+        self.run_next_acp_with(key, profile, config, cancel.into())
+    }
+    pub fn run_next_acp_with(
+        &mut self,
+        key: &Key,
+        profile: &str,
+        config: &AcpEngineConfig,
+        control: Control<'_>,
+    ) -> Result<Option<Turn>, AcpError> {
         self.run_next_via(
             key,
             profile,
@@ -174,7 +276,7 @@ impl<S: ExecutionStore> Harness<S> {
                 config,
                 shared: None,
             },
-            cancel,
+            control,
         )
     }
 
@@ -183,13 +285,15 @@ impl<S: ExecutionStore> Harness<S> {
         key: &Key,
         profile: &str,
         route: Route<'_>,
-        cancel: &CancellationToken,
+        control: Control<'_>,
     ) -> Result<Option<Turn>, AcpError> {
         crate::telemetry::observe("run_next", route.shared.is_some(), || {
             let engine = AcpRuntime {
+                key,
                 profile: runtime(route.config, profile)?,
                 route,
-                cancel,
+                cancel: control.cancel,
+                live: control.interaction.map(Arc::new),
             };
             let result = self.run_next(key, &engine)?;
             let label = if result.is_some() {
@@ -212,6 +316,27 @@ impl<S: ExecutionStore> Harness<S> {
         config: &AcpEngineConfig,
         cancel: &CancellationToken,
     ) -> Result<String, AcpError> {
+        self.ask_acp_with(
+            key,
+            profile,
+            request,
+            Prompt {
+                text: input,
+                images: &[],
+            },
+            config,
+            cancel.into(),
+        )
+    }
+    pub fn ask_acp_with(
+        &mut self,
+        key: &Key,
+        profile: &str,
+        request: &str,
+        input: Prompt<'_>,
+        config: &AcpEngineConfig,
+        control: Control<'_>,
+    ) -> Result<String, AcpError> {
         self.ask_via(
             key,
             profile,
@@ -221,7 +346,7 @@ impl<S: ExecutionStore> Harness<S> {
                 config,
                 shared: None,
             },
-            cancel,
+            control,
         )
     }
 
@@ -230,17 +355,19 @@ impl<S: ExecutionStore> Harness<S> {
         key: &Key,
         profile: &str,
         request: &str,
-        input: &str,
+        input: Prompt<'_>,
         route: Route<'_>,
-        cancel: &CancellationToken,
+        control: Control<'_>,
     ) -> Result<String, AcpError> {
         crate::telemetry::observe("ask", route.shared.is_some(), || {
             let engine = AcpRuntime {
+                key,
                 profile: runtime(route.config, profile)?,
                 route,
-                cancel,
+                cancel: control.cancel,
+                live: control.interaction.map(Arc::new),
             };
-            self.ask_observed(key, request, input, &engine)
+            self.ask_observed(key, request, input.text, input.images, &engine)
         })
     }
 }

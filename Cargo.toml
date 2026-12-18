@@ -1,20 +1,23 @@
 [package]
 name = "agent-harness"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Durable, scoped agent conversations and recoverable turn receipts"
 publish = false
 
 [features]
 default = ["sqlite"]
-sqlite = ["dep:rusqlite"]
+sqlite = ["dep:rusqlite", "dep:serde_json"]
 mcp = ["sqlite", "dep:rmcp", "dep:tokio", "dep:schemars", "dep:serde_json"]
 mcp-stdio = ["mcp", "rmcp/transport-io"]
 mcp-interop = ["mcp", "rmcp/client", "tokio/time"]
 stdio-interop = ["mcp-interop", "mcp-stdio", "tokio/process"]
-acp = ["sqlite", "dep:agentpools-acp-engine"]
+acp = ["sqlite", "dep:base64", "dep:agentpools-acp-engine"]
 
 [dependencies]
+base64 = { version = "0.22.1", optional = true }
+sha2 = "0.10.9"
+infer = { version = "0.19", default-features = false }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 rmcp = { version = "=3.16.0", default-features = false, features = ["server", "macros"], optional = true }
 tokio = { version = "1", features = ["rt", "macros", "sync"], optional = true }

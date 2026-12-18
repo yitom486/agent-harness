@@ -1,14 +1,63 @@
 'use strict'
 const { NativeCall, NativeShared } = require('./agent-harness.node')
 
-async function invoke(call, start, signal) {
+function createCall(hooks) {
+  if (!hooks) return NativeCall.create()
+  const ms = hooks.onPermission ? (hooks.permissionTimeoutMs ?? 30000) : 0
+  if (!Number.isInteger(ms) || ms < 0 || ms > 0xffffffff)
+    throw new RangeError('invalid permission timeout')
+  return NativeCall.create(ms)
+}
+
+async function invoke(call, start, signal, hooks) {
   signal?.throwIfAborted()
   const cancel = () => call.cancel()
   signal?.addEventListener('abort', cancel, { once: true })
+  let failure
+  let finished = false
+  const fail = (error) => {
+    failure ??= error ?? new Error('event handler failed')
+    cancel()
+  }
+  const pump = () => {
+    try {
+      for (const e of call.drain()) {
+        if (failure) return
+        if (e.kind === 'permission') {
+          if (finished || signal?.aborted) continue
+          const answer = hooks.onPermission({ ...e.data, request: e.request })
+          Promise.resolve(answer)
+            .then((option) => {
+              if (!finished && !signal?.aborted && !failure)
+                call.respond(e.data.id, typeof option === 'string' ? option : undefined)
+            })
+            .catch((error) => {
+              if (!finished) fail(error)
+            })
+        } else {
+          const task = hooks.onEvent?.(e)
+          if (task?.then)
+            Promise.resolve(task).catch((error) => {
+              if (!finished) fail(error)
+            })
+        }
+      }
+    } catch (error) {
+      fail(error)
+    }
+  }
+  const timer = hooks && setInterval(pump, 10)
   try {
-    return JSON.parse(await start(call))
+    const raw = await start(call)
+    return JSON.parse(raw)
   } finally {
+    finished = true
+    if (timer) {
+      clearInterval(timer)
+      pump()
+    }
     signal?.removeEventListener('abort', cancel)
+    if (failure) throw failure
   }
 }
 
@@ -21,10 +70,10 @@ class SharedAcp {
     this.#native = new NativeShared(path, options)
   }
 
-  async run(command, signal) {
+  async run(command, signal, hooks) {
     if (this.#closing) throw new Error('shared bridge closed')
-    const call = NativeCall.create()
-    const result = invoke(call, (token) => this.#native.execute(command, token), signal)
+    const call = createCall(hooks)
+    const result = invoke(call, (token) => this.#native.execute(command, token), signal, hooks)
     this.#active.set(call, result)
     try {
       return await result
@@ -49,8 +98,8 @@ class Harness {
     this.#path = path
   }
 
-  run(command, signal) {
-    return invoke(NativeCall.create(), (call) => call.execute(this.#path, command), signal)
+  run(command, signal, hooks) {
+    return invoke(createCall(hooks), (call) => call.execute(this.#path, command), signal, hooks)
   }
 
   shareAcp(options) {

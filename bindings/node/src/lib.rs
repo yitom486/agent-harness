@@ -1,21 +1,50 @@
 mod shared;
-use agent_harness_host::{CancellationToken, Command};
+use agent_harness_host::{CancellationToken, Command, Events, Interaction, interaction};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use serde_json::Value;
+use std::{sync::Mutex, time::Duration};
 
 #[napi]
 pub struct NativeCall {
+    live: Mutex<Option<Interaction>>,
+    events: Option<Events>,
     token: CancellationToken,
 }
 
 #[napi]
 impl NativeCall {
     #[napi(factory)]
-    pub fn create() -> Self {
+    pub fn create(timeout: Option<u32>) -> Self {
+        let (live, events) = match timeout {
+            Some(ms) => {
+                let (tx, rx) = interaction(Duration::from_millis(ms.into()));
+                (Some(tx), Some(rx))
+            }
+            None => (None, None),
+        };
         Self {
+            live: Mutex::new(live),
+            events,
             token: CancellationToken::default(),
         }
+    }
+    #[napi]
+    pub fn drain(&self) -> Vec<Value> {
+        let mut result = Vec::new();
+        if let Some(events) = &self.events {
+            while result.len() < 512 {
+                let Ok(event) = events.recv_timeout(Duration::ZERO) else {
+                    break;
+                };
+                result.push(event);
+            }
+        }
+        result
+    }
+    #[napi]
+    pub fn respond(&self, id: String, option: Option<String>) -> bool {
+        self.events.as_ref().is_some_and(|e| e.respond(&id, option))
     }
     #[napi]
     pub fn cancel(&self) {
@@ -29,11 +58,13 @@ impl NativeCall {
             path,
             command: Some(command),
             token: self.token.clone(),
+            live: self.live.lock().unwrap().take(),
         }))
     }
 }
 
 pub struct Execute {
+    live: Option<Interaction>,
     path: String,
     command: Option<Command>,
     token: CancellationToken,
@@ -46,7 +77,7 @@ impl Task for Execute {
             .command
             .take()
             .ok_or_else(|| Error::from_reason("command already executed"))?;
-        cmd.execute(&self.path, &self.token)
+        cmd.execute(&self.path, &self.token, self.live.take())
             .map_err(|e| Error::from_reason(e.to_string()))
     }
     fn resolve(&mut self, _: Env, output: String) -> Result<String> {

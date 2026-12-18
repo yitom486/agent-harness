@@ -1,5 +1,5 @@
 //! Explicitly scoped process reuse, with no global pool or credential cache.
-use super::{AcpEngineConfig, AcpError, CancellationToken, Route, runtime};
+use super::{AcpEngineConfig, AcpError, CancellationToken, Control, Prompt, Route, runtime};
 use crate::{Error, Harness, Key, State, Turn, validate};
 use agentpools_acp_engine::SharedAcpEngineBackend;
 use std::path::{Path, PathBuf};
@@ -62,19 +62,54 @@ impl SharedAcp {
         input: &str,
         cancel: &CancellationToken,
     ) -> Result<String, AcpError> {
+        self.ask_with(
+            key,
+            request,
+            Prompt {
+                text: input,
+                images: &[],
+            },
+            cancel.into(),
+        )
+    }
+    pub fn ask_with(
+        &self,
+        key: &Key,
+        request: &str,
+        input: Prompt<'_>,
+        control: Control<'_>,
+    ) -> Result<String, AcpError> {
         self.ledger(key)?
-            .ask_via(key, &self.profile, request, input, self.route(), cancel)
+            .ask_via(key, &self.profile, request, input, self.route(), control)
     }
     pub fn enqueue(&self, key: &Key, request: &str, input: &str) -> Result<State, Error> {
+        self.enqueue_prompt(
+            key,
+            request,
+            Prompt {
+                text: input,
+                images: &[],
+            },
+        )
+    }
+    pub fn enqueue_prompt(
+        &self,
+        key: &Key,
+        request: &str,
+        input: Prompt<'_>,
+    ) -> Result<State, Error> {
         self.ledger(key)?
-            .enqueue_acp(key, &self.profile, request, input, &self.config)
+            .enqueue_acp_prompt(key, &self.profile, request, input, &self.config)
     }
     pub fn run_next(
         &self,
         key: &Key,
         cancel: &CancellationToken,
     ) -> Result<Option<Turn>, AcpError> {
+        self.run_next_with(key, cancel.into())
+    }
+    pub fn run_next_with(&self, key: &Key, control: Control<'_>) -> Result<Option<Turn>, AcpError> {
         self.ledger(key)?
-            .run_next_via(key, &self.profile, self.route(), cancel)
+            .run_next_via(key, &self.profile, self.route(), control)
     }
 }
