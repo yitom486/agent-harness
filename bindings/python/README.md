@@ -15,7 +15,15 @@ counts = db.run({"op": "turnCounts", "key": key})
 
 `run` 使用同步调用，在 Rust 工作期间释放 GIL。Python 和 Node 使用相同的命令结构和数据库。可信宿主负责身份、数据库路径、引擎参数和恢复票据。禁止直接转发外部命令。取消由调用方创建 `Cancellation()`，传给 `run(command, token)`，在另一线程调用 `token.cancel()`，随后等待原调用结束。已经提交的数据库操作不会回滚。
 
-### 图片、流式事件与审批
+自动审批默认关闭。仅在可信工作区由宿主启用，普通工具请求会自动选取唯一的 `allow_once`，包括执行命令和文件写入。提问、安全警告和必须人工审批的请求仍交给回调，无回调时拒绝。权限不会写入队列，执行 `runNext` 时需单独指定。 调用示例为 `db.run(command, auto_approve_permissions=True, on_permission=ask_user)`。
+
+### 保留已有 SDK 会话
+
+`db.run_session(turn, open_session, execute)` 接收包含 `key`、`profile`、`request` 和 `input` 的文本请求。宿主的 `open_session(resume)` 按原始会话 ID 恢复或在首次调用时新建，返回含 `session_id` 的句柄。只有绑定后调用的 `execute(session, input)` 才可发送请求，并需返回最终回复字符串。回调由宿主负责超时、取消和资源释放。已完成的相同请求直接重放，发送后抛错则保留未决记录供核对。
+
+### 图片、音频、流式事件与审批
+
+`ask` 和 `enqueue` 接受 `audio` 数组，格式与 `images` 相同，每项包含 MIME 类型 `mimeType` 和标准 Base64 `data`。先发图片，再发音频。共用 8 份、单份 8 MiB、合计 16 MiB 的限制。历史只返回附件摘要，原始字节以明文存储。音频需要底层智能体支持。
 
 ```python
 result = db.run(
@@ -28,7 +36,7 @@ result = db.run(
 )
 ```
 
-`images` 接受标准 Base64，不带 data URL 前缀。`enqueue` 同样支持图片，实时回调在领取时传给 `runNext`。共享句柄支持相同参数。同步回调在调用线程执行。宿主提供的 `ask_user` 应按当前会话展示操作与风险提示，返回本次选项 ID 或 `None`。无审批回调、超时或无效回复都不会授权。Rust 的审批超时不强行打断正在运行的 Python 函数，回调应自行设置等待上限。请在回调返回后关闭共享句柄。
+`images` 接受标准 Base64，不带 data URL 前缀。`enqueue` 同样支持图片，实时回调在领取时传给 `runNext`。共享句柄支持相同参数。同步回调在调用线程执行。宿主提供的 `ask_user` 应按当前会话展示操作与风险提示，返回本次选项 ID 或 `None`。默认模式下无审批回调、超时或无效回复都不会授权。Rust 的审批超时不强行打断正在运行的 Python 函数，回调应自行设置等待上限。请在回调返回后关闭共享句柄。
 
 宿主通过 `remember` 保存笔记，用 `searchMemory`（可选 `allTerms`）和 `getMemory` 查询。结果中的 `author` 表示最近编辑者类别，`request` 和 `updatedRequest` 指向原始和最近编辑依据。纠错调用 `reviseMemory`，传入 `key`、已完成的 `request`、`id`、`revision` 和 `text`。按版本删除调用 `forgetRevision`，传入 `key`、`id` 和 `revision`。版本过期时纠错返回空值，删除返回假。宿主命令不可直接交给智能体，受限写入见[记忆与权限](../../README.md#记忆与权限)。
 

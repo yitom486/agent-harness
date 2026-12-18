@@ -8,6 +8,16 @@ export type Engine = {
   customCommand?: string
   customArgs?: string[]
   dataDir?: string
+  authMethod?: string
+  proxy?: Record<string, unknown>
+  resources?: Record<string, unknown>
+  hostCapabilities?: Record<string, unknown>
+  terminalEnv?: Record<string, string>
+  maxReadBytes?: number
+  terminalOutputByteLimit?: number
+  nativeOptions?: Record<string, unknown>
+  trustedMcpTools?: Array<{ serverName: string; tools: '*' | string[] }>
+  inheritStderr?: boolean
   env?: Record<string, string>
   codeMode?: boolean | 'on' | 'off'
   model?: string
@@ -18,6 +28,8 @@ export type Engine = {
   timeouts?: { handshakeMs?: number; promptMs?: number; closeMs?: number; promptIdleMs?: number }
 }
 export type ImageInput = { mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'; data: string }
+export type AudioInput = { mimeType: 'audio/wav' | 'audio/flac' | 'audio/mpeg' | 'audio/ogg' | 'audio/opus' | 'audio/aac' | 'audio/m4a'; data: string }
+export type AudioRef = Pick<AudioInput, 'mimeType'> & { sha256: string; bytes: number }
 export type ImageRef = Pick<ImageInput, 'mimeType'> & { sha256: string; bytes: number }
 export type TurnEvent = {
   kind: 'turn_started' | 'text_delta' | 'tool_call' | 'tool_call_update' | 'usage' | 'activity' | 'turn_ended' | 'cancelled'
@@ -33,15 +45,17 @@ export type Permission = {
   request: string
   toolCall: Record<string, unknown>
   options: Array<{ optionId: string; name: string; kind: 'allow_once' | 'reject_once' }>
+  kind: 'permission' | 'question' | 'elicitation' | null
   nonAutoApprovable: boolean | null
   securityWarning: unknown
 }
 export type Hooks = {
+  autoApprovePermissions?: boolean
   onEvent?: (event: TurnEvent) => void
   onPermission?: (permission: Permission) => string | null | Promise<string | null>
   permissionTimeoutMs?: number
 }
-export type Turn = { images?: ImageRef[]; request: string; input: string; output: string }
+export type Turn = { images?: ImageRef[]; audio?: AudioRef[]; request: string; input: string; output: string }
 export type Memory = Pick<Key, 'name' | 'channel'> & {
   id: string
   text: string
@@ -65,7 +79,7 @@ export type Unfinished = {
 }
 type Scoped = { key: Key }
 type Agent = Scoped & { profile: string; engine: Engine }
-type Prompt = Agent & { request: string; input: string; images?: ImageInput[] }
+type Prompt = Agent & { request: string; input: string; images?: ImageInput[]; audio?: AudioInput[] }
 type Tool = Scoped & { server: string; tool: string }
 
 export type TurnCounts = Record<State['kind'], number>
@@ -110,7 +124,10 @@ export type StepAction =
   | { complete: { output: string } }
   | { expand: { output: string; tasks: Task[] } }
 type Workflow = Scoped & { run: string }
+export type ExternalTurn = Scoped & { profile: string; request: string; input: string }
 type Operations = {
+  beginExternal: [ExternalTurn, { kind: 'replay'; output: string } | { kind: 'ready'; ticket: string; resume: string | null }]
+  bindExternal: [Scoped & { ticket: string; thread: string }, null]
   startGraph: [Workflow & { tasks: Task[]; parallelism: number; policy?: WorkflowPolicy }, null]
   pendingSteps: [Workflow, PendingStep[]]
   startWorkflow: [Workflow & { steps: Step[]; policy?: WorkflowPolicy }, null]
@@ -170,6 +187,11 @@ export interface SharedAcp {
 /** Privileged host API. Never forward untrusted requests directly. */
 export class Harness {
   constructor(absoluteDatabasePath: string)
+  runSession<S extends { readonly sessionId: string }>(
+    turn: ExternalTurn,
+    open: (resume: string | null) => Promise<S>,
+    execute: (session: S, input: string) => Promise<string>,
+  ): Promise<string>
   shareAcp(options: SharedOptions): SharedAcp
   run<C extends Command>(command: C, signal?: AbortSignal, hooks?: Hooks): Promise<Operations[C['op']][1]>
 }

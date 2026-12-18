@@ -16,10 +16,12 @@ def _encode(value: dict) -> str:
     return json.dumps(value, allow_nan=False, ensure_ascii=False)
 
 
-def _invoke(start, token, on_event, on_permission, timeout):
-    if on_event is None and on_permission is None:
+def _invoke(start, token, on_event, on_permission, timeout, automatic):
+    if not isinstance(automatic, bool):
+        raise TypeError("auto_approve_permissions must be a boolean")
+    if not automatic and on_event is None and on_permission is None:
         return json.loads(start(None))
-    live = _native.Live(timeout if on_permission is not None else 0)
+    live = _native.Live(timeout if on_permission is not None else 0, automatic)
     with ThreadPoolExecutor(max_workers=1) as worker:
         result = worker.submit(start, live)
         try:
@@ -58,6 +60,7 @@ class Harness:
         on_event=None,
         on_permission=None,
         permission_timeout_ms=30000,
+        auto_approve_permissions=False,
     ):
         payload = _encode(command)
         token = token or Cancellation()
@@ -67,7 +70,26 @@ class Harness:
             on_event,
             on_permission,
             permission_timeout_ms,
+            auto_approve_permissions,
         )
+
+    def run_session(self, turn: dict, open_session, execute) -> str:
+        """Host owns the session. Only execute may send the turn."""
+        key = dict(turn["key"])
+        payload = dict(turn, key=key, op="beginExternal")
+        start = self.run(payload)
+        if start["kind"] == "replay":
+            return start["output"]
+        receipt = {"key": key, "ticket": start["ticket"]}
+        try:
+            session = open_session(start["resume"])
+            self.run(dict(receipt, op="bindExternal", thread=session.session_id))
+        except BaseException:
+            self.run(dict(receipt, op="recover", action="release"))
+            raise
+        output = execute(session, payload["input"])
+        self.run(dict(receipt, op="recover", action={"complete": {"output": output}}))
+        return output
 
     def share_acp(self, options: dict) -> "SharedAcp":
         return SharedAcp(self._path, options)
@@ -90,6 +112,7 @@ class SharedAcp(AbstractContextManager):
         on_event=None,
         on_permission=None,
         permission_timeout_ms=30000,
+        auto_approve_permissions=False,
     ):
         payload = _encode(command)
         ticket = object()
@@ -105,6 +128,7 @@ class SharedAcp(AbstractContextManager):
                 on_event,
                 on_permission,
                 permission_timeout_ms,
+                auto_approve_permissions,
             )
         finally:
             with self._condition:

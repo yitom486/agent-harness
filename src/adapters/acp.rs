@@ -54,11 +54,12 @@ impl Route<'_> {
     ) -> Result<(String, Session), AcpEngineError> {
         let mut cfg = self.config.clone();
         if let Some(gate) = gate {
-            if cfg.permission_handler.is_some() || cfg.auto_approve_permissions {
+            if cfg.permission_handler.is_some() {
                 return Err(AcpEngineError::Protocol(
                     "conflicting permission handlers".into(),
                 ));
             }
+            cfg.auto_approve_permissions = false;
             cfg.permission_handler = Some(gate);
         }
         cfg.ephemeral = false;
@@ -155,9 +156,12 @@ impl ports::Runtime for AcpRuntime<'_> {
         Ok(session)
     }
     fn open(&self, resume: Option<&str>) -> Result<AcpSession, AcpError> {
-        let gate = self.live.as_ref().map(|live| {
+        let auto = self.route.config.auto_approve_permissions
+            && self.route.config.permission_handler.is_none();
+        let gate = (auto || self.live.is_some()).then(|| {
             Arc::new(Gate::new(
-                live.clone(),
+                self.live.clone(),
+                auto,
                 self.cancel.clone(),
                 self.key.clone(),
             ))
@@ -191,7 +195,12 @@ impl ports::Session for AcpSession {
             content.push(serde_json::json!({"type":"text","text":input}));
         }
         for image in &self.images {
-            content.push(serde_json::json!({"type":"image","mimeType":image.info().mime_type,"data":STANDARD.encode(image.bytes())}));
+            let kind = if image.info().is_audio() {
+                "audio"
+            } else {
+                "image"
+            };
+            content.push(serde_json::json!({"type":kind,"mimeType":image.info().mime_type,"data":STANDARD.encode(image.bytes())}));
         }
         let prompt = AcpEnginePrompt::from_content(content);
         let mut execute = |prompt| self.session.run(prompt, &self.cancel);

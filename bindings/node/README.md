@@ -28,7 +28,24 @@ const reply = await db.run({
 
 `codeMode` 向支持该扩展的智能体请求程序化工具调用。未声明支持能力时，测试使用的 ACP 桥保留原生工具模式。智能体负责执行环境及工具权限。配置值本身不能证明代码已执行。
 
-### 图片、流式事件与审批
+自动审批默认关闭。仅在可信工作区由宿主启用，普通工具请求会自动选取唯一的 `allow_once`，包括执行命令和文件写入。提问、安全警告和必须人工审批的请求仍交给回调，无回调时拒绝。权限不会写入队列，执行 `runNext` 时需单独指定。 将下面的配置作为第三个参数复用于授权范围内的调用。命令中的 `engine.autoApprovePermissions` 仍被拒绝。
+
+```ts
+const hooks = { autoApprovePermissions: true, onPermission: askUser }
+await db.run(command, signal, hooks)
+```
+
+### 保留已有 SDK 会话
+
+`db.runSession({ key, profile, request, input }, open, execute)` 适用于已有 `AcpClient` 的宿主，当前入口仅接受文本。宿主负责连接、会话、订阅、超时和取消。
+
+- `open(resume)` 返回带有 `sessionId` 的活跃句柄。首次传入 `null`，有原会话 ID 时应复用该句柄或严格恢复。此阶段禁止发送提示。绑定失败会释放预留。
+- `execute(session, input)` 收到原始 SDK 句柄。宿主可以订阅事件、调用 `prompt`，并在运行时支持的情况下用 `steer` 追加指令。仅在拿到最终回复后返回非空字符串。SDK 返回错误时应抛出异常。此路径由宿主配置 SDK 权限，追加内容不单独写入账本。
+- 已完成的相同请求直接返回结果。发送后抛错将保留未决记录，先核对 `pending` 和外部回执，再调用 `recover`。不同运行时、账户或存储目录使用独立的 `profile`。
+
+### 图片、音频、流式事件与审批
+
+`ask` 和 `enqueue` 接受 `audio` 数组，格式与 `images` 相同，每项包含 MIME 类型 `mimeType` 和标准 Base64 `data`。先发图片，再发音频。共用 8 份、单份 8 MiB、合计 16 MiB 的限制。历史只返回附件摘要，原始字节以明文存储。音频需要底层智能体支持。
 
 `ask` 和 `enqueue` 支持 `images` 数组，正文使用不带 data URL 前缀的标准 Base64。只发图片时设置 `input: ''`。每次 `ask` 或 `runNext` 可以在第三个参数提交独立的回调，共享句柄使用相同接口。
 

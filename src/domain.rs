@@ -95,6 +95,8 @@ pub struct Pending {
 pub struct Turn {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::ImageRef>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<crate::ImageRef>,
     pub request: String,
     pub input: String,
     pub output: String,

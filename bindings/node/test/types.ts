@@ -64,3 +64,13 @@ db.run({
   onEvent: event => { const request: string = event.request },
   onPermission: async permission => permission.options.find(o=>o.kind==='reject_once')?.optionId ?? null,
 })
+
+db.run({
+  op: 'ask', key, profile: 'a', engine, request: 'audio', input: 'Listen',
+  audio: [{ mimeType: 'audio/wav', data: 'base64' }],
+}, undefined, { autoApprovePermissions: true })
+const active: Promise<string> = db.runSession(
+  { key, profile: 'sdk', request: 'follow', input: 'Explain' },
+  async resume => ({ sessionId: resume ?? 'new', steer: (text: string) => text }),
+  async (session, input) => session.steer(input),
+)

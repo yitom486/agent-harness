@@ -27,7 +27,12 @@ pub(super) fn load(db: &Connection, seq: i64, manifest: &str) -> Result<Vec<Imag
     let mut images = Vec::new();
     for (position, info) in refs.iter().enumerate() {
         let row = rows.next()?.ok_or(Error::DatabaseFormat)?;
-        let image = Image::new(&info.mime_type, row.get(1)?).map_err(|_| Error::DatabaseFormat)?;
+        let decode = if info.is_audio() {
+            Image::audio
+        } else {
+            Image::new
+        };
+        let image = decode(&info.mime_type, row.get(1)?).map_err(|_| Error::DatabaseFormat)?;
         if row.get::<_, i64>(0)? != position as i64 || image.info() != info {
             return Err(Error::DatabaseFormat);
         }

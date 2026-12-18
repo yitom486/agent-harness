@@ -8,29 +8,33 @@ use turnforge::{
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ImageInput {
+pub struct MediaInput {
     mime_type: String,
     data: String,
 }
 
-fn decode(images: Vec<ImageInput>) -> Result<Vec<Image>, Failure> {
-    if images.len() > MAX_IMAGES {
-        return Err("too many images".into());
+fn decode(images: Vec<MediaInput>, audio: Vec<MediaInput>) -> Result<Vec<Image>, Failure> {
+    if images.len() + audio.len() > MAX_IMAGES {
+        return Err("too many attachments".into());
     }
     let mut remaining = 2 * MAX_IMAGE_BYTES;
     images
         .into_iter()
-        .map(|part| {
+        .map(|part| (part, false))
+        .chain(audio.into_iter().map(|part| (part, true)))
+        .map(|(part, is_audio)| {
             if part.data.len() > MAX_IMAGE_BYTES.min(remaining).div_ceil(3) * 4 {
-                return Err("image too large".into());
+                return Err("attachment too large".into());
             }
             let data = STANDARD
                 .decode(part.data)
-                .map_err(|_| "invalid image encoding")?;
+                .map_err(|_| "invalid attachment encoding")?;
             remaining = remaining
                 .checked_sub(data.len())
-                .ok_or("image budget exceeded")?;
-            Ok(Image::new(&part.mime_type, data)?)
+                .ok_or("attachment budget exceeded")?;
+            let decode = if is_audio { Image::audio } else { Image::new };
+            decode(&part.mime_type, data)
+                .map_err(|_| "invalid attachment type, signature or size".into())
         })
         .collect()
 }
@@ -101,7 +105,9 @@ pub enum Command {
         request: String,
         input: String,
         #[serde(default)]
-        images: Vec<ImageInput>,
+        images: Vec<MediaInput>,
+        #[serde(default)]
+        audio: Vec<MediaInput>,
         engine: Box<AcpEngineAgentOptions>,
     },
     Enqueue {
@@ -110,13 +116,26 @@ pub enum Command {
         request: String,
         input: String,
         #[serde(default)]
-        images: Vec<ImageInput>,
+        images: Vec<MediaInput>,
+        #[serde(default)]
+        audio: Vec<MediaInput>,
         engine: Box<AcpEngineAgentOptions>,
     },
     RunNext {
         key: Key,
         profile: String,
         engine: Box<AcpEngineAgentOptions>,
+    },
+    BeginExternal {
+        key: Key,
+        profile: String,
+        request: String,
+        input: String,
+    },
+    BindExternal {
+        key: Key,
+        ticket: Ticket,
+        thread: String,
     },
     Status {
         key: Key,
@@ -283,6 +302,7 @@ impl Command {
                 request,
                 input,
                 images,
+                audio,
                 engine,
             } => encode(db.ask_acp_with(
                 &key,
@@ -290,7 +310,7 @@ impl Command {
                 &request,
                 Prompt {
                     text: &input,
-                    images: &decode(images)?,
+                    images: &decode(images, audio)?,
                 },
                 &engine_config(*engine)?,
                 control,
@@ -301,6 +321,7 @@ impl Command {
                 request,
                 input,
                 images,
+                audio,
                 engine,
             } => encode(db.enqueue_acp_prompt(
                 &key,
@@ -308,7 +329,7 @@ impl Command {
                 &request,
                 Prompt {
                     text: &input,
-                    images: &decode(images)?,
+                    images: &decode(images, audio)?,
                 },
                 &engine_config(*engine)?,
             )?),
@@ -317,6 +338,30 @@ impl Command {
                 profile,
                 engine,
             } => encode(db.run_next_acp_with(&key, &profile, &engine_config(*engine)?, control)?),
+            BeginExternal {
+                key,
+                profile,
+                request,
+                input,
+            } => {
+                if profile.trim().is_empty() {
+                    return Err(turnforge::Error::Invalid.into());
+                }
+                encode(db.begin(&key, &format!("external/{profile}"), &request, &input)?)
+            }
+            BindExternal {
+                key,
+                ticket,
+                thread,
+            } => {
+                if !db
+                    .pending(&key)?
+                    .is_some_and(|pending| pending.ticket == ticket)
+                {
+                    return Err(turnforge::Error::Stale.into());
+                }
+                encode(db.bind(&ticket, &thread)?)
+            }
             Status { key, request } => encode(db.status(&key, &request)?),
             CancelQueued { key, request } => encode(db.cancel_queued(&key, &request)?),
             Pending { key } => encode(db.pending(&key)?),
@@ -402,14 +447,18 @@ pub enum Operation {
         request: String,
         input: String,
         #[serde(default)]
-        images: Vec<ImageInput>,
+        images: Vec<MediaInput>,
+        #[serde(default)]
+        audio: Vec<MediaInput>,
     },
     Enqueue {
         key: Key,
         request: String,
         input: String,
         #[serde(default)]
-        images: Vec<ImageInput>,
+        images: Vec<MediaInput>,
+        #[serde(default)]
+        audio: Vec<MediaInput>,
     },
     RunNext {
         key: Key,
@@ -451,12 +500,13 @@ impl Operation {
                 request,
                 input,
                 images,
+                audio,
             } => encode(owner.ask_with(
                 &key,
                 &request,
                 Prompt {
                     text: &input,
-                    images: &decode(images)?,
+                    images: &decode(images, audio)?,
                 },
                 control,
             )?),
@@ -465,12 +515,13 @@ impl Operation {
                 request,
                 input,
                 images,
+                audio,
             } => encode(owner.enqueue_prompt(
                 &key,
                 &request,
                 Prompt {
                     text: &input,
-                    images: &decode(images)?,
+                    images: &decode(images, audio)?,
                 },
             )?),
             Self::RunNext { key } => encode(owner.run_next_with(&key, control)?),

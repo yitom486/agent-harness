@@ -51,7 +51,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         protocolVersion: 1,
         agentCapabilities: {
           loadSession: true,
-          promptCapabilities: { image: true },
+          promptCapabilities: { image: true, audio: true },
           ...(process.argv[3] === 'ptc'
             ? { _meta: { toolsMode: { values: ['native', 'ptc'] } } }
             : {}),
@@ -80,11 +80,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       const messages = sessions.get(sessionId)
       if (!messages) throw new Error('wrong session')
       const text = params.prompt.find((block) => block.type === 'text')?.text
-      if (text === 'photo' || text === undefined) {
+      if (text === 'photo' || text === 'listen' || text === undefined) {
         chunk(
           sessionId,
           params.prompt
-            .filter((b) => b.type === 'image')
+            .filter((b) => b.type === (text === 'listen' ? 'audio' : 'image'))
             .map((b) => b.data)
             .join('|') || 'missing',
         )

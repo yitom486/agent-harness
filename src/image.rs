@@ -15,28 +15,51 @@ pub struct ImageRef {
     pub bytes: usize,
 }
 
+impl ImageRef {
+    pub fn is_audio(&self) -> bool {
+        self.mime_type.starts_with("audio/")
+    }
+}
+
 #[derive(Clone)]
-pub struct Image {
+pub struct Attachment {
     info: ImageRef,
     data: Arc<[u8]>,
 }
 
-impl std::fmt::Debug for Image {
+/// Original image API, also used by the existing mixed-media queue.
+pub type Image = Attachment;
+
+impl std::fmt::Debug for Attachment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.info.fmt(f)
     }
 }
 
-impl Image {
+impl Attachment {
     /// Check the declared format and file signature without decoding pixels.
     pub fn new(mime: &str, data: Vec<u8>) -> Result<Self> {
-        if data.len() > MAX_IMAGE_BYTES
-            || !matches!(
-                mime,
-                "image/png" | "image/jpeg" | "image/webp" | "image/gif"
-            )
-            || !infer::is_mime(&data, mime)
-        {
+        if !matches!(
+            mime,
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+        ) {
+            return Err(Error::Invalid);
+        }
+        Self::checked(mime, mime, data)
+    }
+
+    pub fn audio(mime: &str, data: Vec<u8>) -> Result<Self> {
+        let signature = match mime {
+            "audio/wav" => "audio/x-wav",
+            "audio/flac" => "audio/x-flac",
+            "audio/mpeg" | "audio/ogg" | "audio/opus" | "audio/aac" | "audio/m4a" => mime,
+            _ => return Err(Error::Invalid),
+        };
+        Self::checked(mime, signature, data)
+    }
+
+    fn checked(mime: &str, signature: &str, data: Vec<u8>) -> Result<Self> {
+        if data.len() > MAX_IMAGE_BYTES || !infer::is_mime(&data, signature) {
             return Err(Error::Invalid);
         }
         let info = ImageRef {

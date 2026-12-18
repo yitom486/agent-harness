@@ -412,3 +412,90 @@ test('late approvals cannot authorize the following request', {timeout:12000}, a
     },
   }), 'before:no')
 })
+
+test('automatic approval is a host choice and never leaks to the next call', async (t) => {
+  const { db, agent, key } = setup(t)
+  const command = { op: 'ask', ...agent, request: 'auto', input: 'approve' }
+  const hooks = { autoApprovePermissions: true, onPermission: () => assert.fail('unexpected prompt') }
+  assert.equal(await db.run(command, undefined, hooks), 'before:yes')
+  assert.equal(await db.run({ ...command, request: 'manual' }, undefined, {
+    onPermission: () => 'no',
+  }), 'before:no')
+  const { workspace, principal } = key
+  const shared = db.shareAcp({ workspace, principal, engine: agent.engine, profile: agent.profile })
+  t.after(() => shared.close())
+  assert.equal(await shared.run({ op: 'ask', key: { ...key, name: 'auto' }, request: 'shared', input: 'approve' },
+    undefined, { autoApprovePermissions: true }), 'before:yes')
+})
+
+test('queued audio survives reopen and arrives as an audio block', async (t) => {
+  const { db, agent, dir, key } = setup(t)
+  const audio = { mimeType: 'audio/wav', data: 'UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQIAAAAAAA==' }
+  const prompt = { ...agent, request: 'listen', input: 'listen', audio: [audio] }
+  await db.run({ ...prompt, op: 'enqueue' })
+  const turn = await new Harness(join(dir, 'db')).run({ op: 'runNext', ...agent })
+  assert.equal(turn.output, audio.data)
+  assert.equal(turn.audio[0].mimeType, audio.mimeType)
+  assert.equal(turn.audio[0].sha256.length, 64)
+  assert.equal(turn.images, undefined)
+  assert.deepEqual((await db.run({ op: 'history', key }))[0].audio, turn.audio)
+  await assert.rejects(db.run({ ...prompt, op: 'ask', audio: [] }), /different input/)
+  await assert.rejects(db.run({ ...prompt, request: 'fake', op: 'ask', audio: [{...audio, data: image.data}] }), /invalid/i)
+})
+
+test('host-owned SDK session can steer in flight and replay without reopening', { timeout: 12000 }, async (t) => {
+  const { db, key, dir } = setup(t)
+  const fixture = resolve(__dirname, '../../../tests/fixtures')
+  const { createRequire } = require('node:module')
+  const { AcpClient, DEFAULT_RUNTIME_REGISTRY } = createRequire(join(fixture, 'package.json'))('@yitom/acp-client')
+  const pi = DEFAULT_RUNTIME_REGISTRY.get('pi-native')
+  const client = new AcpClient({
+    workspaceRoot: dir,
+    runtime: {
+      ...pi,
+      spawn: { resolveCommand: () => ({ command: 'node', args: [join(fixture, 'steering.mjs')] }) },
+    },
+  })
+  t.after(() => client.disconnect())
+  const turn = { key, request: 'sdk-1', input: 'start', profile: 'local-pi' }
+  const open = async (resume) => {
+    assert.equal(resume, null)
+    assert.equal((await client.connect()).ok, true)
+    const opened = await client.createSession()
+    assert.equal(opened.ok, true)
+    return opened.value
+  }
+  const run = async (session, input) => {
+    let output = ''
+    let steering
+    const unsubscribe = session.subscribe((event) => {
+      if (event.type !== 'message_delta' || event.role !== 'agent') return
+      output += event.text
+      if (!steering) steering = session.steer('focus')
+    })
+    try {
+      const result = await session.prompt(input, { timeoutMs: 5000 })
+      assert.equal(result.ok, true)
+      assert.equal((await steering).ok, true)
+      return output
+    } finally {
+      unsubscribe()
+    }
+  }
+  await assert.rejects(db.runSession({ ...turn, audio: [] }, assert.fail, assert.fail), /invalid/)
+  assert.equal(await db.runSession(turn, open, run), 'started:focus')
+  assert.equal(await db.runSession(turn, assert.fail, assert.fail), 'started:focus')
+  await assert.rejects(db.runSession({ ...turn, request: 'bad' }, async (resume) => {
+    assert.equal(resume, 'native-pi-session')
+    return { sessionId: 'wrong' }
+  }, assert.fail), /native thread changed/)
+  assert.equal(await db.run({ op: 'pending', key }), null)
+  const start = await db.run({ ...turn, op: 'beginExternal', request: 'isolation' })
+  await assert.rejects(db.run({ op: 'bindExternal', key: { ...key, principal: 'other' },
+    ticket: start.ticket, thread: 'native-pi-session' }), /stale ticket/)
+  assert.equal((await db.run({ op: 'pending', key })).dispatched, false)
+  await db.run({ op: 'recover', key, ticket: start.ticket, action: 'release' })
+  await assert.rejects(db.runSession({ ...turn, request: 'uncertain' }, async sessionId => ({ sessionId }),
+    async () => { throw new Error('connection lost') }), /connection lost/)
+  assert.equal((await db.run({ op: 'pending', key })).dispatched, true)
+})

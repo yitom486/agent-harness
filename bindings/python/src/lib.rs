@@ -35,10 +35,10 @@ struct Live {
 #[pymethods]
 impl Live {
     #[new]
-    fn new(timeout_ms: u32) -> Self {
+    fn new(timeout_ms: u32, automatic: bool) -> Self {
         let (live, events) = interaction(Duration::from_millis(timeout_ms.into()));
         Self {
-            live: Mutex::new(Some(live)),
+            live: Mutex::new(Some(live.with_auto_approval(automatic))),
             events,
         }
     }

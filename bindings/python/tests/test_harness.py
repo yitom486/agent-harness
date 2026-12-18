@@ -140,6 +140,18 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(turn["output"], gif["data"])
             self.assertEqual(turn["images"][0]["mimeType"], gif["mimeType"])
             self.assertTrue(all(e["request"] == "photo" for e in events))
+            self.assertEqual(
+                bridge.run(
+                    {
+                        "op": "ask",
+                        "key": self.key,
+                        "request": "auto",
+                        "input": "approve",
+                    },
+                    auto_approve_permissions=True,
+                ),
+                "before:yes",
+            )
             denied = bridge.run(
                 {
                     "op": "ask",
@@ -150,6 +162,23 @@ class HarnessTests(unittest.TestCase):
                 on_permission=lambda p: "no",
             )
             self.assertEqual(denied, "before:no")
+
+    def test_host_session_lifecycle(self):
+        from types import SimpleNamespace
+
+        turn = {"key": self.key, "profile": "local", "request": "sdk", "input": "hi"}
+        session = SimpleNamespace(session_id="my-session")
+
+        def open_session(resume):
+            self.assertIsNone(resume)
+            return session
+
+        def execute(current, text):
+            self.assertIs(current, session)
+            return text + "!"
+
+        self.assertEqual(self.db.run_session(turn, open_session, execute), "hi!")
+        self.assertEqual(self.db.run_session(turn, self.fail, self.fail), "hi!")
 
     def test_closed_bridge_and_scope(self):
         with self.db.share_acp(self.opts) as bridge:

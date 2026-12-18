@@ -15,11 +15,14 @@ pub struct NativeCall {
 #[napi]
 impl NativeCall {
     #[napi(factory)]
-    pub fn create(timeout: Option<u32>) -> Self {
+    pub fn create(timeout: Option<u32>, automatic: Option<bool>) -> Self {
         let (live, events) = match timeout {
             Some(ms) => {
                 let (tx, rx) = interaction(Duration::from_millis(ms.into()));
-                (Some(tx), Some(rx))
+                (
+                    Some(tx.with_auto_approval(automatic.unwrap_or(false))),
+                    Some(rx),
+                )
             }
             None => (None, None),
         };

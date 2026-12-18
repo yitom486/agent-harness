@@ -313,14 +313,18 @@ impl ConversationStore for SqliteStore {
         )?;
         Ok(stmt
             .query_map(key.parts(), |r| {
-                Ok(Turn {
-                    images: serde_json::from_str(&r.get::<_, String>(3)?).map_err(|err| {
+                let media: Vec<crate::ImageRef> = serde_json::from_str(&r.get::<_, String>(3)?)
+                    .map_err(|err| {
                         rusqlite::Error::FromSqlConversionFailure(
                             3,
                             rusqlite::types::Type::Text,
                             Box::new(err),
                         )
-                    })?,
+                    })?;
+                let (audio, images) = media.into_iter().partition(crate::ImageRef::is_audio);
+                Ok(Turn {
+                    images,
+                    audio,
                     request: r.get(0)?,
                     input: r.get(1)?,
                     output: r.get(2)?,

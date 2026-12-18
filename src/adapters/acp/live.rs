@@ -26,6 +26,15 @@ pub struct Interaction {
     events: SyncSender<Value>,
     slot: Slot,
     timeout: Duration,
+    automatic: bool,
+}
+
+impl Interaction {
+    /// Opt in for this invocation only. Warnings and questions still require a host.
+    pub fn with_auto_approval(mut self, enabled: bool) -> Self {
+        self.automatic = enabled;
+        self
+    }
 }
 
 /// The host owns this end. Read concurrently while the turn is running.
@@ -41,6 +50,7 @@ pub fn interaction(timeout: Duration) -> (Interaction, Events) {
         Interaction {
             events,
             slot: slot.clone(),
+            automatic: false,
             timeout,
         },
         Events {
@@ -74,21 +84,28 @@ impl Drop for Events {
 
 pub(super) struct Gate {
     key: crate::Key,
-    live: Arc<Interaction>,
+    live: Option<Arc<Interaction>>,
+    automatic: bool,
     cancel: CancellationToken,
     active: Mutex<Option<Active>>,
 }
 
 struct Active {
     session: String,
-    sender: StreamSender,
+    sender: Option<StreamSender>,
     deadline: Instant,
 }
 
 impl Gate {
-    pub(super) fn new(live: Arc<Interaction>, cancel: CancellationToken, key: crate::Key) -> Self {
+    pub(super) fn new(
+        live: Option<Arc<Interaction>>,
+        automatic: bool,
+        cancel: CancellationToken,
+        key: crate::Key,
+    ) -> Self {
         Self {
             key,
+            automatic: automatic || live.as_ref().is_some_and(|v| v.automatic),
             live,
             cancel,
             active: Mutex::new(None),
@@ -105,12 +122,23 @@ impl Gate {
         let (sender, receiver) = stream_channel(64);
         *self.active.lock().unwrap() = Some(Active {
             session: session.into(),
-            sender: sender.clone(),
+            sender: self.live.as_ref().map(|_| sender.clone()),
             deadline: Instant::now()
                 .checked_add(timeout)
                 .unwrap_or_else(Instant::now),
         });
         std::thread::scope(|scope| {
+            // Drop the final sender before joining, even during unwinding.
+            struct Reset<'a>(&'a Gate);
+            impl Drop for Reset<'_> {
+                fn drop(&mut self) {
+                    self.0.active.lock().unwrap().take();
+                }
+            }
+            let _reset = Reset(self);
+            if self.live.is_none() {
+                return execute(prompt);
+            }
             scope.spawn(move || {
                 for event in receiver {
                     if event.kind == "thought_delta" {
@@ -129,23 +157,16 @@ impl Gate {
                     }
                 }
             });
-            // Drop the final sender before joining, even during unwinding.
-            struct Reset<'a>(&'a Gate);
-            impl Drop for Reset<'_> {
-                fn drop(&mut self) {
-                    self.0.active.lock().unwrap().take();
-                }
-            }
-            let _reset = Reset(self);
             execute(prompt.with_stream(sender))
         })
     }
 
     // Absorb brief bursts but never block a cancelled turn behind a stalled UI.
     fn publish(&self, mut item: Value) -> bool {
+        let Some(live) = &self.live else { return false };
         let start = Instant::now();
         loop {
-            match self.live.events.try_send(item) {
+            match live.events.try_send(item) {
                 Ok(()) => return true,
                 Err(TrySendError::Disconnected(_)) => return false,
                 Err(TrySendError::Full(value)) => item = value,
@@ -159,7 +180,7 @@ impl Gate {
 
     fn ask(&self, params: &Value) -> Option<String> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        if self.live.timeout.is_zero() || self.cancel.is_cancelled() {
+        if self.cancel.is_cancelled() {
             return None;
         }
         let (sender, deadline) = {
@@ -172,17 +193,12 @@ impl Gate {
             {
                 return None;
             }
-            (
-                active.sender.clone(),
-                active
-                    .deadline
-                    .min(Instant::now().checked_add(self.live.timeout)?),
-            )
+            (active.sender.clone(), active.deadline)
         };
         let mut options = Vec::new();
         for option in params.get("options")?.as_array()? {
             let id = option.get("optionId")?.as_str()?;
-            if id.is_empty() || options.iter().any(|o: &&Value| o["optionId"] == id) {
+            if id.trim().is_empty() || options.iter().any(|o: &&Value| o["optionId"] == id) {
                 return None;
             }
             options.push(option);
@@ -192,9 +208,37 @@ impl Gate {
         if options.is_empty() {
             return None;
         }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let ordinary = |p: &Value| {
+            (p.get("kind").is_none() || p["kind"] == "permission")
+                && (p.get("nonAutoApprovable").is_none() || p["nonAutoApprovable"] == false)
+                && p["securityWarning"].is_null()
+        };
+        if self.automatic
+            && ordinary(params)
+            && ordinary(&params["params"])
+            && ["toolCallId", "id", "name"].iter().any(|field| {
+                params["toolCall"][*field]
+                    .as_str()
+                    .is_some_and(|v| !v.trim().is_empty())
+            })
+        {
+            let mut grants = options.iter().filter(|o| o["kind"] == "allow_once");
+            if let (Some(grant), None) = (grants.next(), grants.next()) {
+                return grant["optionId"].as_str().map(str::to_owned);
+            }
+        }
+        let live = self.live.as_ref()?;
+        let sender = sender?;
+        if live.timeout.is_zero() {
+            return None;
+        }
+        let deadline = deadline.min(Instant::now().checked_add(live.timeout)?);
         let id = NEXT.fetch_add(1, Ordering::Relaxed).to_string();
         let (send, rx) = mpsc::sync_channel(1);
-        *self.live.slot.lock().unwrap() = Some(Pending {
+        *live.slot.lock().unwrap() = Some(Pending {
             id: id.clone(),
             send,
             deadline,
@@ -202,7 +246,7 @@ impl Gate {
         });
         let mut event = StreamEvent::new("permission", None);
         let payload = json!({
-            "id":id, "key": self.key, "toolCall":params["toolCall"], "options":options,
+            "id":id, "key": self.key, "kind":params["kind"], "toolCall":params["toolCall"], "options":options,
             "nonAutoApprovable":params["nonAutoApprovable"], "securityWarning":params["securityWarning"]
         });
         event.data_json = Some(payload.to_string());
@@ -223,7 +267,7 @@ impl Gate {
         } else {
             None
         };
-        self.live.slot.lock().unwrap().take();
+        live.slot.lock().unwrap().take();
         choice.filter(|option| {
             !self.cancel.is_cancelled()
                 && Instant::now() < deadline
@@ -247,10 +291,64 @@ mod tests {
     use crate::{Channel, Key};
 
     #[test]
+    fn unattended_grants_are_scoped_and_unambiguous() {
+        let gate = Gate::new(
+            None,
+            true,
+            CancellationToken::default(),
+            Key::new("w", "u", Channel::Topic, "read"),
+        );
+        let request = json!({
+            "sessionId": "mine",
+            "toolCall": {"toolCallId": "1", "title": "Read"},
+            "options": [{"optionId": "yes", "kind": "allow_once"}]
+        });
+        let blocked = [
+            json!({"sessionId": "other"}),
+            json!({"toolCall": {}}),
+            json!({"kind": "question"}),
+            json!({"kind": "elicitation"}),
+            json!({"nonAutoApprovable": true}),
+            json!({"securityWarning": {}}),
+            json!({"params": {"securityWarning": {}}}),
+            json!({"options": [{"optionId": "yes", "kind": "allow_always"}]}),
+            json!({"options": [
+                {"optionId": "yes", "kind": "allow_once"},
+                {"optionId": "other", "kind": "allow_once"}
+            ]}),
+            json!({"options": [
+                {"optionId": "yes", "kind": "allow_once"},
+                {"optionId": "yes", "kind": "reject_once"}
+            ]}),
+        ];
+        assert_eq!(gate.handle(&request)["outcome"], "cancelled");
+        gate.run(
+            "mine",
+            "one",
+            Duration::from_secs(2),
+            AcpEnginePrompt::text("hello"),
+            |_| {
+                assert_eq!(gate.handle(&request)["optionId"], "yes");
+                for changes in blocked {
+                    let mut altered = request.clone();
+                    altered
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(changes.as_object().unwrap().clone());
+                    assert_eq!(gate.handle(&altered)["outcome"], "cancelled");
+                }
+                gate.cancel.cancel();
+                assert_eq!(gate.handle(&request)["outcome"], "cancelled");
+            },
+        );
+    }
+
+    #[test]
     fn mismatched_sessions_and_permanent_grants_never_reach_host() {
         let (live, events) = interaction(Duration::from_millis(500));
         let gate = Gate::new(
-            Arc::new(live),
+            Some(Arc::new(live)),
+            false,
             CancellationToken::default(),
             Key::new("w", "u", Channel::Topic, "read"),
         );
@@ -268,7 +366,8 @@ mod tests {
         let (live, events) = interaction(Duration::from_secs(5));
         let cancel = CancellationToken::default();
         let gate = Gate::new(
-            Arc::new(live),
+            Some(Arc::new(live)),
+            false,
             cancel.clone(),
             Key::new("w", "u", Channel::Topic, "read"),
         );

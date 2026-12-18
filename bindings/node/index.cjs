@@ -6,7 +6,9 @@ function createCall(hooks) {
   const ms = hooks.onPermission ? (hooks.permissionTimeoutMs ?? 30000) : 0
   if (!Number.isInteger(ms) || ms < 0 || ms > 0xffffffff)
     throw new RangeError('invalid permission timeout')
-  return NativeCall.create(ms)
+  if (hooks.autoApprovePermissions !== undefined && typeof hooks.autoApprovePermissions !== 'boolean')
+    throw new TypeError('autoApprovePermissions must be a boolean')
+  return NativeCall.create(ms, hooks.autoApprovePermissions === true)
 }
 
 async function invoke(call, start, signal, hooks) {
@@ -100,6 +102,26 @@ class Harness {
 
   run(command, signal, hooks) {
     return invoke(createCall(hooks), (call) => call.execute(this.#path, command), signal, hooks)
+  }
+
+  // Host owns the SDK client and all its sessions. Never send before binding.
+  async runSession(turn, open, execute) {
+    const payload = { ...turn, op: 'beginExternal', key: { ...turn.key } }
+    const start = await this.run(payload)
+    if (start.kind === 'replay') return start.output
+    const receipt = { key: payload.key, ticket: start.ticket }
+    let session
+    try {
+      session = await open(start.resume)
+      await this.run({ op: 'bindExternal', ...receipt, thread: session.sessionId })
+    } catch (error) {
+      await this.run({ op: 'recover', ...receipt, action: 'release' })
+      throw error
+    }
+    // Once sent, an error is ambiguous. Keep the ticket for explicit recovery.
+    const output = await execute(session, payload.input)
+    await this.run({ op: 'recover', ...receipt, action: { complete: { output } } })
+    return output
   }
 
   shareAcp(options) {

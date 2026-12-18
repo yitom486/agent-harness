@@ -1,6 +1,6 @@
 # TurnForge
 
-TurnForge 是一个用 Rust 编写的智能体运行框架。它保存会话与工作流进度，支持中断恢复、工具审批和按权限共享记忆。应用可以通过 `Runtime` 和 `Session` 接入自己的智能体，也可以启用 `acp`，通过 AgentPools 的 ACP 适配器发送图文请求和接收实时事件。
+TurnForge 是一个用 Rust 编写的智能体运行框架。它保存会话与工作流进度，支持中断恢复、工具审批和按权限共享记忆。应用可以通过 `Runtime` 和 `Session` 接入自己的智能体，也可以启用 `acp`，通过 AgentPools 的 ACP 适配器发送图文和音频请求和接收实时事件。
 
 ## 使用 TurnForge
 
@@ -58,16 +58,17 @@ assert!(db.history(&main)?.is_empty());
 
 启用 `acp` 时，`Harness::ask_acp` 封装前三步。宿主传入可信的 `AcpEngineConfig`、取消令牌和稳定的非敏感 profile。profile 应能区分不同智能体、账户及会话存储位置。引擎须支持持久会话和恢复。默认每次新请求打开并关闭一次连接，禁用临时会话，恢复失败时不切换到新会话。仅将非空、以 `end_turn` 正常结束且成功关闭的回复记为完成。错误后检查 `pending`。
 
-## 图片、流式事件与审批
+## 图片、音频、流式事件与审批
 
-Rust 用户通过 `acp::Prompt { text, images }` 发送文本和有序的图片快照。使用 `Image::new(mime, bytes)` 创建图片。支持 PNG、JPEG、WebP、GIF，校验类型、文件签名与大小，不做像素解码。每份请求最多 8 张、单张 8 MiB、合计 16 MiB。底层运行时需支持相应输入，仍应遵守引擎自身的消息大小限制。
+Rust 用户通过 `acp::Prompt { text, images }` 发送文本和有序附件。现有 `images` 字段可混合存放 `Image::new(mime, bytes)` 创建的图片与 `Attachment::audio(mime, bytes)` 创建的音频。支持 PNG、JPEG、WebP、GIF 以及 `audio/wav`、`audio/mpeg`、`audio/flac`、`audio/ogg`、`audio/opus`、`audio/aac` 和 `audio/m4a`。校验类型、文件签名与大小，不解码或转码。每次最多 8 份、单份 8 MiB、合计 16 MiB。底层运行时需支持相应输入，仍应遵守引擎自身的消息大小限制。
 
 - `ask_acp_with` 和 `SharedAcp::ask_with` 直接提问。队列使用 `enqueue_acp_prompt` 和 `run_next_acp_with`，共享句柄对应 `enqueue_prompt` 和 `run_next_with`。原有文本入口继续可用。
-- 图片原始字节与请求在同一个事务中保存。历史记录只附带格式、字节数和 SHA-256，不返回图片正文。请求 ID 相同但图片或顺序不同会报冲突。恢复时按顺序验证每份快照，校验失败会回滚领取。数据库含明文图片，纳入私有存储和备份范围。
+- 附件原始字节与请求在同一个事务中保存。历史记录只附带格式、字节数和 SHA-256，不返回附件正文。请求 ID 相同但附件或顺序不同会报冲突。恢复时按顺序验证每份快照，校验失败会回滚领取。数据库含明文附件，纳入私有存储和备份范围。
 - `acp::interaction(timeout)` 为每次调用创建独立的发送端和事件接收端。执行线程将发送端交给 `Control { cancel, interaction: Some(live) }`，宿主在另一线程用 `events.recv_timeout` 读取事件。事件携带请求 ID。收到 `permission` 时校验 `data.key`、操作内容和安全警告，通过 `events.respond(id, option_id)` 提交一次性选项或用 `None` 拒绝。
-- 只接受该次请求提供的 `allow_once` 和 `reject_once`。超时、取消、身份错配、未知选项或关闭通道均不会授权。普通流可以把审批等待时间设为零。交互通道与自定义 Rust 审批处理器或自动放行配置互斥。
+- 只接受该次请求提供的 `allow_once` 和 `reject_once`。超时、取消、身份错配、未知选项或关闭通道均不会授权。普通流可以把审批等待时间设为零。交互通道与自定义 Rust 审批处理器互斥。
+- 可信宿主可对本次调用选择 `live.with_auto_approval(true)`，也可对专用配置使用 `config.with_auto_approve_permissions(true)`。自动审批仅选择唯一的 `allow_once`，包括读写文件和命令执行。提问、安全警告及禁止自动授权的请求仍需宿主明确响应。没有可用回调则拒绝。审批策略不随队列入库，领取任务时由宿主决定。
 - 事件包含开始、文本增量、工具调用与状态、引擎报告的用量、活动、结束或取消。宿主应及时处理事件，缓冲区持续满一秒会请求取消。部分输出只用于显示，执行结果以最终返回值和持久化状态为准。重放已完成请求只返回原结果，审批和事件均不会重放。
-- 自定义存储实现需适配 `ExecutionStore::begin` 和 `ConversationStore::enqueue` 的图片参数，原子保存内容和请求身份。自定义运行时可实现 `Runtime::open_turn`，默认实现拒绝带图请求，防止丢图后只发送文本。
+- 自定义存储实现需适配 `ExecutionStore::begin` 和 `ConversationStore::enqueue` 的附件参数，原子保存内容和请求身份。自定义运行时可实现 `Runtime::open_turn`，默认实现拒绝带附件的请求，防止丢失附件后只发送文本。
 
 ## 复用 ACP 桥接进程
 

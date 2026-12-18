@@ -93,8 +93,13 @@ impl<S: ExecutionStore> Harness<S> {
             }
         };
         self.complete(&ticket, &output)?;
+        let (audio, images) = images
+            .iter()
+            .map(|i| i.info().clone())
+            .partition(crate::ImageRef::is_audio);
         Ok(Turn {
-            images: images.iter().map(|i| i.info().clone()).collect(),
+            images,
+            audio,
             request,
             input,
             output,
