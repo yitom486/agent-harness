@@ -28,7 +28,7 @@ assert!(db.history(&main)?.is_empty());
 3. 完整回答使用 `complete` 保存。请求执行期间不持有数据库事务。重放已完成请求直接读取结果。
 4. 遇到中断，使用 `pending` 查询。若 `dispatched` 为假，确认旧执行已停止后使用 `cancel_open` 释放预留，再重试。若为真，说明已获准发送，无法据此确定引擎是否收到请求。先核对引擎状态和可能的外部副作用。确认完整结果后调用 `complete`，或确认旧执行已停止并决定放弃后调用 `abandon`。放弃会保留原请求 ID，且不会回滚原生会话。不会自动重发状态不明的请求。
 
-启用 `acp` 时，`Harness::ask_acp` 封装前三步。宿主传入可信的 `AcpEngineConfig`、取消令牌和稳定的非敏感 profile。profile 应能区分不同智能体、账户及会话存储位置。引擎须支持持久会话和恢复。每次新请求打开并关闭一次连接，禁用临时会话，恢复失败时不切换到新会话。仅将非空、以 `end_turn` 正常结束且成功关闭的回复记为完成。错误后检查 `pending`。当前不含进程池、流式 UI、跨语言绑定或模型记忆压缩。
+启用 `acp` 时，`Harness::ask_acp` 封装前三步。宿主传入可信的 `AcpEngineConfig`、取消令牌和稳定的非敏感 profile。profile 应能区分不同智能体、账户及会话存储位置。引擎须支持持久会话和恢复。每次新请求打开并关闭一次连接，禁用临时会话，恢复失败时不切换到新会话。仅将非空、以 `end_turn` 正常结束且成功关闭的回复记为完成。错误后检查 `pending`。当前适配器按请求开关连接，不提供常驻进程池、流式 UI 或模型记忆压缩。
 
 ## 持久任务队列
 
@@ -86,18 +86,35 @@ db.set_memory_access(&main, &topic, false)?;
 
 工具权限默认关闭，按会话和精确的服务名、工具名授权。工具获得授权后可访问本会话的笔记。额外来源需要同一工作区、同一用户、一次直接授权，覆盖该来源现有和以后的笔记。权限不会传递。撤销只影响之后的读取，已返回的内容不能收回。内置检索按字面子串匹配，英文 ASCII 忽略大小写，结果按最新保存优先，每次最多 20 条。
 
-## 本地 MCP 服务
+## 进程内调用与可选 MCP 传输
 
-`mcp` 特性使用 [MCP 官方 Rust SDK](https://github.com/modelcontextprotocol/rust-sdk) 的工具路由、参数解析和 stdio 传输。默认构建无需 MCP。宿主先调用 `Harness::open` 初始化或升级数据库，再为每个会话独立启动受信任的服务进程。
+默认构建直接使用 Rust 库。启用 `mcp` 后，Rust 宿主可在进程内创建 `MemoryServer::open(path, reader)`，通过 [MCP 官方 Rust SDK](https://github.com/modelcontextprotocol/rust-sdk) 的 `ServiceExt::serve` 接入已有传输。宿主先调用 `Harness::open` 初始化或升级数据库，再为每个会话绑定可信身份。只读服务只提供 `memory_search` 和 `memory_get`，每次读取都在同一数据库快照中核对工具和来源权限。内存传输只适用于同一个进程，不能直接连接外部智能体。
+
+需要外部 stdio 客户端兼容时，单独选择 `mcp-stdio`。它没有网络监听端口。正常使用 Rust 库和原生 Node 绑定不需要构建、打包或启动这个程序。
 
 ```sh
-cargo build --locked --features mcp --bin agent-harness-memory
-# 命令行格式：agent-harness-memory DB WORKSPACE PRINCIPAL main|topic NAME
+cargo test --locked --features mcp-interop --test mcp
+cargo build --locked --features mcp-stdio --bin agent-harness-memory
+# agent-harness-memory DB WORKSPACE PRINCIPAL main|topic NAME
 ```
 
-服务以只读方式打开现有数据库，只提供 `memory_search` 和 `memory_get`。工具列表按实时授权过滤，每次读取都在同一数据库快照中核对工具和来源权限。工具参数无法切换会话或修改授权。服务无网络监听端口。验证官方客户端与子进程的交互可执行 `cargo test --locked --features mcp-interop --test mcp`。
-
 宿主负责认证并固定可执行文件、数据库路径和身份参数，参数应使用非敏感标识。不要让不可信的智能体直接读数据库、改启动命令或任意执行本地程序。其他 MCP 服务与智能体自带工具有各自的授权路径。需要使用本库授权表时，负责分发调用的宿主必须在实际执行前检查 `tool_allowed`，单独设置授权记录不会拦截第三方工具。
+
+## TypeScript 原生绑定
+
+[bindings/node](bindings/node/README.md) 使用 napi-rs。Node 或 Bun 进程直接调用 Rust。现有 `acp-client` 仍负责与智能体通信。当前按请求建立 ACP 连接，多个并发请求可能同时有多个桥接进程。Code Mode 通过智能体的能力协商启用，执行环境由智能体提供。Harness 不再额外启动执行器。
+
+在仓库根安装测试依赖并构建本机模块。Pi 验证需要已安装的 Pi CLI，使用回环地址上的受控模型响应检查实际工具输出。
+
+```sh
+npm ci --prefix tests/fixtures --ignore-scripts --no-audit --no-fund
+npm ci --prefix bindings/node --ignore-scripts --no-audit --no-fund
+npm run build --prefix bindings/node -- --release --strip
+npm run typecheck --prefix bindings/node
+npm test --prefix bindings/node
+bun test bindings/node/test/harness.test.cjs
+npm run test:pi --prefix bindings/node
+```
 
 ## 本地验证
 
@@ -112,8 +129,8 @@ cargo test --locked
 ```sh
 npm ci --prefix tests/fixtures --ignore-scripts --no-audit --no-fund
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-features -- --include-ignored
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-features -- --include-ignored
 ```
 
 默认测试桥为 `@yitom/acp-client@0.4.9`。可通过 `ACP_ENGINE_JS` 指向另一个可信版本的 `dist/sidecar.cjs` 绝对路径，复用相同的跨进程用例。测试通过只说明该桥在这些用例中可用，不代表真实模型、打包应用或所有运行时均已验证。

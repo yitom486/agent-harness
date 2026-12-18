@@ -22,9 +22,12 @@ for await (const line of createInterface({input: process.stdin})) {
   appendFileSync(join(dir, 'calls'), method + '\n');
   switch (method) {
     case 'initialize':
-      reply({protocolVersion: 1, agentCapabilities: {loadSession: true, sessionCapabilities: {close: {}}}, authMethods: []});
+      reply({protocolVersion: 1, agentCapabilities: {loadSession: true,
+        ...(process.argv[3] === 'ptc' ? {_meta:{toolsMode:{values:['native','ptc']}}} : {}),
+        sessionCapabilities: {close: {}}}, authMethods: []});
       break;
     case 'session/new':
+      writeFileSync(join(dir, 'mode'), params._meta?.toolsMode ?? 'native');
       sessionId = randomUUID();
       writeFileSync(join(dir, 'latest'), sessionId);
       messages = [];

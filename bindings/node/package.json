@@ -1,0 +1,16 @@
+{
+  "name": "agent-harness",
+  "version": "0.1.0",
+  "private": true,
+  "main": "index.cjs",
+  "types": "index.d.ts",
+  "files": ["index.cjs", "index.d.ts", "agent-harness.node"],
+  "scripts": {
+    "build": "napi build --no-js --dts native.d.ts",
+    "typecheck": "tsc --strict --noEmit --module nodenext --target es2022 test/types.ts",
+    "test:pi": "node --test test/pi.cjs",
+    "test": "node --test test/*.test.cjs"
+  },
+  "napi": { "binaryName": "agent-harness" },
+  "devDependencies": { "@napi-rs/cli": "^3.0.0", "typescript": "~5.9.3", "@types/node": "^22.0.0" }
+}

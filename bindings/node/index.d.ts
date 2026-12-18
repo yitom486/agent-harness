@@ -1,0 +1,69 @@
+export type Scope = { workspace: string; principal: string; channel: 'main' | 'topic' }
+export type Key = Scope & { name: string }
+export type Engine = {
+  cwd: string
+  engineRuntime: string
+  program?: string
+  args?: string[]
+  customCommand?: string
+  customArgs?: string[]
+  dataDir?: string
+  env?: Record<string, string>
+  codeMode?: boolean | 'on' | 'off'
+  model?: string
+  effort?: string
+  mode?: string
+  configOptions?: Record<string, string | boolean>
+  mcpServers?: Record<string, unknown>[]
+  timeouts?: { handshakeMs?: number; promptMs?: number; closeMs?: number; promptIdleMs?: number }
+}
+export type Turn = { request: string; input: string; output: string }
+export type Memory = Pick<Key, 'name' | 'channel'> & { request: string; id: string; text: string }
+export type State =
+  | { kind: 'queued' | 'opening' | 'sent' | 'cancelled' | 'abandoned' }
+  | { kind: 'done'; output: string }
+export type Pending = { request: string; dispatched: boolean; ticket: string }
+export type Unfinished = {
+  name: string
+  runtime: string
+  request: string
+  durable: boolean
+  state: State
+}
+type Scoped = { key: Key }
+type Agent = Scoped & { profile: string; engine: Engine }
+type Prompt = Agent & { request: string; input: string }
+type Tool = Scoped & { server: string; tool: string }
+
+type Operations = {
+  ask: [Prompt, string]
+  enqueue: [Prompt, State]
+  runNext: [Agent, Turn | null]
+  status: [Scoped & { request: string }, State | null]
+  cancelQueued: [Scoped & { request: string }, null]
+  pending: [Scoped, Pending | null]
+  recover: [
+    Scoped & {
+      ticket: string
+      action: 'release' | 'confirmCancel' | 'abandon' | { complete: { output: string } }
+    },
+    null,
+  ]
+  history: [Scoped, Turn[]]
+  list: [Scope, string[]]
+  unfinished: [Scope, Unfinished[]]
+  remember: [Scoped & { request: string; text: string }, string]
+  forget: [Scoped & { id: string }, boolean]
+  setToolAccess: [Tool & { allow: boolean }, null]
+  toolAllowed: [Tool, boolean]
+  setMemoryAccess: [Scoped & { source: Key; allow: boolean }, null]
+  searchMemory: [Scoped & { query: string; limit: number }, Memory[]]
+  getMemory: [Scoped & { id: string }, Memory | null]
+}
+export type Command = { [K in keyof Operations]: { op: K } & Operations[K][0] }[keyof Operations]
+
+/** Privileged host API. Never forward untrusted requests directly. */
+export class Harness {
+  constructor(absoluteDatabasePath: string)
+  run<C extends Command>(command: C, signal?: AbortSignal): Promise<Operations[C['op']][1]>
+}

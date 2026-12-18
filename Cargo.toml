@@ -8,11 +8,13 @@ publish = false
 [features]
 default = []
 mcp = ["dep:rmcp", "dep:tokio", "dep:schemars", "dep:serde_json"]
-mcp-interop = ["mcp", "rmcp/client", "tokio/process", "tokio/time"]
+mcp-stdio = ["mcp", "rmcp/transport-io"]
+mcp-interop = ["mcp", "rmcp/client", "tokio/time"]
+stdio-interop = ["mcp-interop", "mcp-stdio", "tokio/process"]
 acp = ["dep:agentpools", "dep:agentpools-acp-engine"]
 
 [dependencies]
-rmcp = { version = "=3.16.0", default-features = false, features = ["server", "macros", "transport-io"], optional = true }
+rmcp = { version = "=3.16.0", default-features = false, features = ["server", "macros"], optional = true }
 tokio = { version = "1", features = ["rt", "macros", "sync"], optional = true }
 schemars = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
@@ -28,4 +30,9 @@ tempfile = "3"
 [[bin]]
 name = "agent-harness-memory"
 path = "src/bin/memory.rs"
-required-features = ["mcp"]
+required-features = ["mcp-stdio"]
+
+[workspace]
+members = ["bindings/node"]
+default-members = ["."]
+resolver = "3"

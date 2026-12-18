@@ -12,12 +12,20 @@ fn call(name: &'static str, args: Value) -> CallToolRequestParams {
 
 #[tokio::test(flavor = "current_thread")]
 async fn official_client_enforces_live_grants_for_listing_and_direct_calls() {
-    tokio::time::timeout(std::time::Duration::from_secs(15), check_permissions())
+    tokio::time::timeout(std::time::Duration::from_secs(15), check_permissions(false))
         .await
         .unwrap();
 }
 
-async fn check_permissions() {
+#[cfg(feature = "stdio-interop")]
+#[tokio::test(flavor = "current_thread")]
+async fn optional_stdio_service_enforces_the_same_grants() {
+    tokio::time::timeout(std::time::Duration::from_secs(15), check_permissions(true))
+        .await
+        .unwrap();
+}
+
+async fn check_permissions(stdio: bool) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("memory.sqlite");
     let mut db = Harness::open(&file).unwrap();
@@ -30,18 +38,41 @@ async fn check_permissions() {
     db.bind(&ticket, "thread").unwrap();
     db.complete(&ticket, "sensitive reply").unwrap();
     let id = db.remember(&source, "req", "practice reading").unwrap();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_agent-harness-memory"))
-        .arg(&file)
-        .args(["org", "alice", "main", "default"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let client =
-        ().serve((child.stdout.take().unwrap(), child.stdin.take().unwrap()))
-            .await
-            .unwrap();
+    let (client, service) = if stdio {
+        #[cfg(feature = "stdio-interop")]
+        {
+            let mut child =
+                tokio::process::Command::new(env!("CARGO_BIN_EXE_agent-harness-memory"))
+                    .arg(&file)
+                    .args(["org", "alice", "main", "default"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+            let pipes = (child.stdout.take().unwrap(), child.stdin.take().unwrap());
+            let client = ().serve(pipes).await.unwrap();
+            let service = tokio::spawn(async move {
+                assert!(child.wait().await.unwrap().success());
+            });
+            (client, service)
+        }
+        #[cfg(not(feature = "stdio-interop"))]
+        unreachable!()
+    } else {
+        let (server_pipe, client_pipe) = tokio::io::duplex(16384);
+        let server = agent_harness::mcp::MemoryServer::open(&file, main.clone()).unwrap();
+        let service = tokio::spawn(async move {
+            server
+                .serve(server_pipe)
+                .await
+                .unwrap()
+                .waiting()
+                .await
+                .unwrap();
+        });
+        (().serve(client_pipe).await.unwrap(), service)
+    };
     let search = || call(SEARCH, json!({"query":"reading"}));
     let get = || call(GET, json!({"id":id}));
     assert!(client.list_all_tools().await.unwrap().is_empty());
@@ -105,7 +136,7 @@ async fn check_permissions() {
     db.set_tool_access(&main, SERVER, SEARCH, false).unwrap();
     assert!(client.call_tool(search()).await.is_err());
     client.cancel().await.unwrap();
-    assert!(child.wait().await.unwrap().success());
+    service.await.unwrap();
 }
 
 #[test]

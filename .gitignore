@@ -2,3 +2,6 @@
 node_modules/
 *.sqlite
 *.sqlite-*
+
+/bindings/node/*.node
+/bindings/node/native.d.ts
