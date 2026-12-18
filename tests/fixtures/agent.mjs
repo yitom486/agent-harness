@@ -7,8 +7,16 @@ const dir = process.argv[2];
 const send = packet => console.log(JSON.stringify({jsonrpc: '2.0', ...packet}));
 let sessionId;
 let messages;
+let waiting;
 for await (const line of createInterface({input: process.stdin})) {
   const {id, method, params} = JSON.parse(line);
+  if (method === 'session/cancel' && waiting) {
+    appendFileSync(join(dir, 'calls'), method + '\n');
+    if (id !== undefined) send({id, result:{}});
+    send({id:waiting.id, result:{stopReason:waiting.reason}});
+    waiting = undefined;
+    continue;
+  }
   if (id === undefined) continue;
   const reply = result => send({id, result});
   appendFileSync(join(dir, 'calls'), method + '\n');
@@ -20,6 +28,7 @@ for await (const line of createInterface({input: process.stdin})) {
       sessionId = randomUUID();
       writeFileSync(join(dir, 'latest'), sessionId);
       messages = [];
+      writeFileSync(join(dir, sessionId), JSON.stringify(messages));
       reply({sessionId});
       break;
     case 'session/load':
@@ -35,6 +44,11 @@ for await (const line of createInterface({input: process.stdin})) {
     case 'session/prompt': {
       if (params.sessionId !== sessionId) throw new Error('wrong session');
       const text = params.prompt.find(block => block.type === 'text').text;
+      if (text === 'wait' || text === 'late') {
+        waiting = {id, reason: text === 'wait' ? 'cancelled' : 'end_turn'};
+        writeFileSync(join(dir, 'waiting'), 'ready');
+        break;
+      }
       messages.push(text);
       writeFileSync(join(dir, sessionId), JSON.stringify(messages));
       send({method:'session/update', params:{sessionId, update:{

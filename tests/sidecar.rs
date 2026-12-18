@@ -135,3 +135,125 @@ fn pre_cancel_or_open_failure_releases_the_reservation() {
     ));
     assert!(db.pending(&key).unwrap().is_none());
 }
+
+fn cancel_while_running(input: &str, queued: bool) -> (Harness, Key, Result<String, AcpError>) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let key = Key::new("a", "b", Channel::Topic, "cancel");
+    let mut db = Harness::open(":memory:").unwrap();
+    let token = CancellationToken::default();
+    let signal = token.clone();
+    let ready = dir.path().join("waiting");
+    let worker = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !ready.exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(6),
+                "agent never received prompt"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        signal.cancel();
+    });
+    let result = if queued {
+        db.enqueue_acp(&key, "local", "1", input, &cfg).unwrap();
+        db.enqueue_acp(&key, "local", "2", "next", &cfg).unwrap();
+        db.run_next_acp(&key, "local", &cfg, &token)
+            .map(|turn| turn.unwrap().output)
+    } else {
+        db.ask_acp(&key, "local", "1", input, &cfg, &token)
+    };
+    worker.join().unwrap();
+    let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert_eq!(
+        calls.matches("session/cancel").count(),
+        1,
+        "{calls} {result:?}"
+    );
+    assert!(db.history(&key).unwrap().is_empty());
+    if queued {
+        assert_eq!(
+            db.status(&key, "1").unwrap(),
+            Some(agent_harness::State::Cancelled)
+        );
+        let next = db
+            .run_next_acp(&key, "local", &cfg, &CancellationToken::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.output, "next");
+        assert_eq!(db.history(&key).unwrap().len(), 1);
+    }
+    (db, key, result)
+}
+
+#[test]
+#[ignore = "requires Node and the published ACP sidecar, see README"]
+fn confirmed_cancellation_unlocks_the_conversation() {
+    let (db, key, result) = cancel_while_running("wait", false);
+    assert!(db.pending(&key).unwrap().is_none(), "{result:?}");
+    assert!(matches!(result, Err(AcpError::Cancelled)));
+}
+
+#[test]
+#[ignore = "requires Node and the published ACP sidecar, see README"]
+fn unconfirmed_cancellation_stays_pending() {
+    let (db, key, result) = cancel_while_running("late", false);
+    assert!(db.pending(&key).unwrap().unwrap().dispatched);
+    assert!(matches!(result, Err(AcpError::Engine(_))));
+}
+
+#[test]
+#[ignore = "requires Node and the published ACP sidecar, see README"]
+fn durable_acp_retries_open_failure_and_resumes_without_repeating_prompts() {
+    use agent_harness::State;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let token = CancellationToken::default();
+    let key = Key::new("a", "b", Channel::Topic, "queue");
+    let path = dir.path().join("ledger.sqlite");
+    let mut db = Harness::open(&path).unwrap();
+    db.enqueue_acp(&key, "local", "1", "one", &cfg).unwrap();
+    db.enqueue_acp(&key, "local", "2", "two", &cfg).unwrap();
+    let mut bad = cfg.clone();
+    bad.program = dir.path().join("missing");
+    assert!(db.run_next_acp(&key, "local", &bad, &token).is_err());
+    assert_eq!(db.status(&key, "1").unwrap(), Some(State::Queued));
+    let one = db
+        .run_next_acp(&key, "local", &cfg, &token)
+        .unwrap()
+        .unwrap();
+    assert_eq!(one.output, "one");
+    drop(db);
+    let mut db = Harness::open(&path).unwrap();
+    assert_eq!(
+        db.enqueue_acp(&key, "local", "1", "one", &cfg).unwrap(),
+        State::Done {
+            output: "one".into()
+        }
+    );
+    let two = db
+        .run_next_acp(&key, "local", &cfg, &token)
+        .unwrap()
+        .unwrap();
+    assert_eq!(two.request, "2");
+    assert_eq!(two.output, "one|two");
+    assert!(
+        db.run_next_acp(&key, "local", &cfg, &token)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls"))
+            .unwrap()
+            .matches("session/prompt")
+            .count(),
+        2
+    );
+}
+
+#[test]
+#[ignore = "requires Node and the published ACP sidecar, see README"]
+fn next_task_can_resume_the_same_thread_after_cancellation() {
+    let (_, _, result) = cancel_while_running("wait", true);
+    assert!(matches!(result, Err(AcpError::Cancelled)));
+}

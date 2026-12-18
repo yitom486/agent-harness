@@ -5,6 +5,8 @@ use std::{path::Path, time::Duration};
 
 #[cfg(feature = "acp")]
 pub mod acp;
+mod queue;
+pub use queue::{Claim, State, Unfinished};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -63,6 +65,8 @@ pub enum Error {
     Pending,
     #[error("this request was abandoned and cannot be replayed")]
     Abandoned,
+    #[error("the request was cancelled")]
+    Cancelled,
     #[error("the session belongs to a different runtime profile")]
     RuntimeMismatch,
     #[error("native thread changed or already belongs to another conversation")]
@@ -151,10 +155,13 @@ impl Harness {
                     .prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'")?
                     .exists([])? =>
             {
-                tx.execute_batch(include_str!("schema.sql"))?
+                tx.execute_batch(include_str!("migrations/001.sql"))?
             }
-            (0x41474831, 1) => (),
+            (0x41474831, 1 | 2) => (),
             _ => return Err(Error::DatabaseFormat),
+        }
+        if version < 2 {
+            tx.execute_batch(include_str!("migrations/002.sql"))?;
         }
         tx.commit()?;
         Ok(Self(db))
@@ -162,56 +169,20 @@ impl Harness {
 
     /// Reserve a turn, or return a completed receipt without contacting the engine.
     pub fn begin(&mut self, key: &Key, runtime: &str, request: &str, input: &str) -> Result<Start> {
-        validate(&key.params())?;
-        validate(&[runtime, request])?;
-        if input.trim().is_empty() {
-            return Err(Error::Invalid);
-        }
         let tx = transaction(&mut self.0)?;
-        tx.execute(
-            "INSERT INTO sessions(workspace,principal,channel,name,runtime) VALUES (?,?,?,?,?)
-            ON CONFLICT(workspace,principal,channel,name) DO NOTHING",
-            params![
-                key.workspace,
-                key.principal,
-                key.channel.name(),
-                key.name,
-                runtime
-            ],
-        )?;
-        let (id, owner, resume): (i64, String, Option<String>) = tx.query_row(
-            "SELECT id,runtime,thread FROM sessions WHERE workspace=? AND principal=? AND channel=? AND name=?",
-            key.params(),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        if owner != runtime {
-            return Err(Error::RuntimeMismatch);
-        }
-        let prior = tx
-            .query_row(
-                "SELECT input,phase,output FROM turns WHERE session=? AND request=?",
-                params![id, request],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        if let Some((original, phase, output)) = prior {
-            if original != input {
-                return Err(Error::Conflict);
-            }
-            return match (phase.as_str(), output) {
-                ("done", Some(output)) => Ok(Start::Replay { output }),
-                ("abandoned", _) => Err(Error::Abandoned),
+        let (id, resume) = queue::ensure_session(&tx, key, runtime, request, input)?;
+        if let Some(state) = queue::prior(&tx, id, request, input)? {
+            return match state {
+                State::Done { output } => Ok(Start::Replay { output }),
+                State::Abandoned => Err(Error::Abandoned),
+                State::Cancelled => Err(Error::Cancelled),
                 _ => Err(Error::Pending),
             };
         }
         if tx
-            .prepare("SELECT 1 FROM turns WHERE session=? AND phase IN ('opening','sent')")?
+            .prepare(
+                "SELECT 1 FROM turns WHERE session=? AND phase IN ('queued','opening','sent')",
+            )?
             .exists([id])?
         {
             return Err(Error::Pending);
@@ -242,9 +213,18 @@ impl Harness {
         Ok(())
     }
 
-    /// An open failure before bind can be retried with the same request id.
+    /// Release before dispatch. A durable request keeps its FIFO position.
+    /// A direct request can be retried with the same request id.
     pub fn cancel_open(&mut self, ticket: &Ticket) -> Result<()> {
         let tx = transaction(&mut self.0)?;
+        if tx.execute(
+            "UPDATE turns SET phase='queued' WHERE ticket=? AND phase='opening' AND durable=1",
+            [&ticket.0],
+        )? == 1
+        {
+            tx.commit()?;
+            return Ok(());
+        }
         let id: i64 = tx
             .query_row(
                 "DELETE FROM turns WHERE ticket=? AND phase='opening' RETURNING session",

@@ -21,14 +21,47 @@ assert!(db.history(&main)?.is_empty());
 
 ## 调用与故障恢复
 
-每次用户操作生成一个请求 ID，断线重试沿用原 ID 和输入。一次操作的 ID 只在所属逻辑会话内唯一。
+每次用户操作生成一个请求 ID，断线重试沿用原 ID 和输入。请求 ID 在所属逻辑会话内唯一。
 
-1. `begin` 返回已完成结果或一张新票据和可选的原生会话 ID。同一会话同时只允许一条未决请求。已记录的请求 ID 配上不同输入会报冲突。
+1. `begin` 返回已完成结果或一张新票据和可选的原生会话 ID。同一会话同时只允许一条正在打开或已获准发送的请求，有排队任务时新的直接调用不能插队。已记录的请求 ID 配上不同输入会报冲突。
 2. 打开或恢复原生会话后，发送前调用 `bind`。必须验证成功才能发送。恢复时如果原生 ID 发生变化，立即停止。原生 ID 在同一运行配置下只能绑定一个逻辑会话。
 3. 完整回答使用 `complete` 保存。请求执行期间不持有数据库事务。重放已完成请求直接读取结果。
 4. 遇到中断，使用 `pending` 查询。若 `dispatched` 为假，确认旧执行已停止后使用 `cancel_open` 释放预留，再重试。若为真，说明已获准发送，无法据此确定引擎是否收到请求。先核对引擎状态和可能的外部副作用。确认完整结果后调用 `complete`，或确认旧执行已停止并决定放弃后调用 `abandon`。放弃会保留原请求 ID，且不会回滚原生会话。不会自动重发状态不明的请求。
 
 启用 `acp` 时，`Harness::ask_acp` 封装前三步。宿主传入可信的 `AcpEngineConfig`、取消令牌和稳定的非敏感 profile。profile 应能区分不同智能体、账户及会话存储位置。引擎须支持持久会话和恢复。每次新请求打开并关闭一次连接，禁用临时会话，恢复失败时不切换到新会话。仅将非空、以 `end_turn` 正常结束且成功关闭的回复记为完成。错误后检查 `pending`。当前不含进程池、流式 UI、跨语言绑定或模型记忆压缩。
+
+## 持久任务队列
+
+使用 `enqueue` 保存任务。应用重启后按工作区、用户和通道调用 `unfinished`，可以找回从未产生过完整回答的会话。每次调用 `claim_next` 按入队顺序领取一个任务，随后按上面的发送流程调用 `bind` 和 `complete`。每次领取都会换发票据，已释放的旧票据无法发送或写回结果。
+
+```rust
+use agent_harness::{Channel, Harness, Key, State};
+
+let mut db = Harness::open(":memory:")?;
+let key = Key::new("team", "owner", Channel::Topic, "review");
+db.enqueue(&key, "local", "r1", "Review the document")?;
+db.enqueue(&key, "local", "r2", "Summarize the findings")?;
+let claim = db.claim_next(&key, "local")?.unwrap();
+assert_eq!(claim.request, "r1");
+db.cancel_open(&claim.ticket)?; // 模拟引擎在发送前启动失败
+assert_eq!(db.status(&key, "r1")?, Some(State::Queued));
+assert_eq!(db.claim_next(&key, "local")?.unwrap().request, "r1");
+# Ok::<(), agent_harness::Error>(())
+```
+
+启用 ACP 后用 `enqueue_acp` 入队，宿主每次调用 `run_next_acp` 最多执行一个任务。配置和密钥由宿主在执行时提供，数据库只持久化配置标识。入队时与执行时应保证标识对应同一个可信配置。宿主负责唤醒工作线程、限制并发和重试频率。各任务独立，存在前置依赖时，宿主应先核对前一项结果再提交下一项。
+
+| 查询到的状态 | 宿主可以做什么 |
+| --- | --- |
+| `Queued` | 领取任务，或通过 `cancel_queued` 撤销指定请求。 |
+| `Opening` | 等待原工作线程。确认原执行已停止后，调用 `cancel_open` 让持久任务回到原队列位置。直接请求则释放预留。 |
+| `Sent` | 等待完成或核对结果。禁止仅因超时重发。 |
+| `Done` | 从 `status` 或重复入队的返回值获取原结果。 |
+| `Cancelled`、`Abandoned` | 请求已经终止，原 ID 不会再次执行。 |
+
+执行中使用专属的 `CancellationToken` 请求停止。领取前令牌已取消时，队列保持原样。领取后，只有确认未发送或原请求明确返回取消且连接成功关闭，适配器才记录取消。仅收到取消指令的回执、等待取消超时或结果不确定时，需核对 `pending`。其他后端自行确认已停止并完成资源清理后才能调用 `confirm_cancel`。取消不会撤销工具已经产生的副作用。
+
+数据库首次打开时在事务内迁移到版本 2。升级保留版本 1 的会话、原生 ID、旧票据和回复。旧版程序无法读取升级后的数据库。队列和会话共用一份请求记录。
 
 ## 本地验证
 
