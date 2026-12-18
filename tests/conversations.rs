@@ -155,7 +155,7 @@ fn unrelated_and_future_databases_are_refused() {
     drop(Harness::open(&path).unwrap());
     rusqlite::Connection::open(&path)
         .unwrap()
-        .pragma_update(None, "user_version", 4)
+        .pragma_update(None, "user_version", i32::MAX)
         .unwrap();
     assert!(matches!(Harness::open(&path), Err(Error::DatabaseFormat)));
 }

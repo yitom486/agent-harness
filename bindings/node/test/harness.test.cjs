@@ -196,3 +196,31 @@ test('matching engine settings do not pool across distinct owners', async (t) =>
     await Promise.all([alice.close(), bob.close()])
   }
 })
+
+test('workflow recovers a completed ACP receipt without another prompt', async (t) => {
+  const { db, key, dir, agent } = setup(t)
+  const scope = { key, run: 'import' }
+  const steps = [{ id: 'extract', input: 'page' }, { id: 'save', input: 'page-id' }]
+  await db.run({ op: 'startWorkflow', ...scope, steps })
+  const { ticket, step, effectId } = await db.run({ op: 'claimStep', ...scope })
+  await db.run({ op: 'updateStep', ...scope, ticket, action: 'dispatch' })
+  await db.run({ op: 'ask', ...agent, request: effectId, input: step.input })
+
+  // Simulate a host restart after the ACP reply, before checkpointing.
+  const reopened = new Harness(join(dir, 'db'))
+  const pending = await reopened.run({ op: 'pendingStep', ...scope })
+  assert.equal(pending.dispatched, true)
+  assert.equal(pending.effectId, effectId)
+  await assert.rejects(reopened.run({ op: 'claimStep', ...scope }))
+  const state = await reopened.run({ op: 'status', key, request: pending.effectId })
+  assert.deepEqual(state, { kind: 'done', output: 'page' })
+  await reopened.run({ op: 'updateStep', ...scope, ticket: pending.ticket,
+    action: { complete: { output: state.output } } })
+  assert.deepEqual(await db.run({ op: 'workflow', ...scope }), [
+    { id: 'extract', state }, { id: 'save', state: { kind: 'queued' } },
+  ])
+  assert.equal((await db.run({ op: 'history', key })).length, 1)
+  await db.run({ op: 'cancelWorkflow', ...scope })
+  const { workspace, principal, channel } = key
+  assert.deepEqual(await db.run({ op: 'unfinishedWorkflows', workspace, principal, channel }), [])
+})

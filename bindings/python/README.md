@@ -23,3 +23,20 @@ uv venv target/check-python
 uv pip install --python target/check-python/bin/python target/wheels/agent_harness-*.whl
 target/check-python/bin/python -I -m unittest discover -v -s bindings/python/tests
 ```
+
+## 工作流恢复
+
+Python 和 Node 共用[步骤检查点](../../README.md#步骤级恢复)。可信宿主提交计划，再逐步执行。下面的 `execute` 由宿主提供，返回非空字符串，使用 `effectId` 去重。
+
+```python
+job = {"key": key, "run": "normalize-v1"}
+db.run(dict(job, op="startWorkflow", steps=steps))
+claim = db.run(dict(job, op="claimStep"))
+if claim:
+    update = dict(job, op="updateStep", ticket=claim["ticket"])
+    db.run(dict(update, action="dispatch"))
+    output = execute(claim["step"], claim["effectId"])
+    db.run(dict(update, action={"complete": {"output": output}}))
+```
+
+重启后使用 `unfinishedWorkflows` 发现任务，通过 `workflow` 查询结果。若存在活动步骤，使用 `pendingStep` 核对票据和外部回执。禁止在异常处理里自动重发。

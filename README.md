@@ -10,7 +10,7 @@
 | --- | --- |
 | `domain` | 会话标识、请求状态、票据和重放规则 |
 | `application` | 校验输入、限制跨用户授权、协调执行和恢复 |
-| `ports` | 用 `ExecutionStore`、`ConversationStore`、`MemoryStore` 约定存储行为，用 `Runtime` 和 `Session` 约定运行时行为 |
+| `ports` | 用 `ExecutionStore`、`ConversationStore`、`MemoryStore`、`WorkflowStore` 约定存储行为，用 `Runtime` 和 `Session` 约定运行时行为 |
 | `adapters` | SQLite 事务和迁移、ACP 会话、只读 MCP 服务 |
 
 仅接入执行流程的存储只需实现 `ExecutionStore`。替代实现必须原子地领取请求、校验票据和绑定原生会话，保证同一会话最多有一条正在打开或已获准发送的请求。运行时只有在确认请求未发送或执行已停止时才能报告取消。默认的 SQLite 实现可通过关闭默认功能移除，内置 ACP 和 MCP 功能会启用 SQLite。
@@ -53,7 +53,7 @@ assert!(db.history(&main)?.is_empty());
 
 ## 持久任务队列
 
-Durable 的恢复单位是一次请求。宿主重启后可以继续领取排队的任务，已完成的请求可以按原 ID 重放结果。若发送后断线，必须先核对原执行结果，再决定补录回复、确认取消或放弃。库没有集成 `pi-durable`，也不记录一次模型交互内部各个工具调用的检查点。涉及外部写入的工具仍需自行处理幂等性。
+请求队列按单次请求恢复，多步骤任务使用下文的工作流接口。宿主重启后可以继续领取排队的任务，已完成的请求可以按原 ID 重放结果。若发送后断线，必须先核对原执行结果，再决定补录回复、确认取消或放弃。库没有集成 `pi-durable`，也不记录一次模型交互内部各个工具调用的检查点。涉及外部写入的工具仍需自行处理幂等性。
 
 使用 `enqueue` 保存任务。应用重启后按工作区、用户和通道调用 `unfinished`，可以找回从未产生过完整回答的会话。每次调用 `claim_next` 按入队顺序领取一个任务，随后按上面的发送流程调用 `bind` 和 `complete`。每次领取都会换发票据，已释放的旧票据无法发送或写回结果。
 
@@ -84,7 +84,46 @@ assert_eq!(db.claim_next(&key, "local")?.unwrap().request, "r1");
 
 执行中使用专属的 `CancellationToken` 请求停止。领取前令牌已取消时，队列保持原样。领取后，只有确认未发送或原请求明确返回取消且连接成功关闭，适配器才记录取消。仅收到取消指令的回执、等待取消超时或结果不确定时，需核对 `pending`。其他后端自行确认已停止并完成资源清理后才能调用 `confirm_cancel`。取消不会撤销工具已经产生的副作用。
 
-数据库首次打开时在事务内迁移到版本 3。升级保留版本 1 和 2 的会话、原生 ID、旧票据和回复。旧版程序无法读取升级后的数据库。队列和会话共用一份请求记录。
+数据库首次打开时在事务内迁移到版本 4。升级保留版本 1 至 3 的会话、原生 ID、旧票据、回复和已有记忆。旧版程序无法读取升级后的数据库。队列和会话共用一份请求记录。
+
+## 步骤级恢复
+
+工作流使用同一数据库中的独立记录。宿主按逻辑会话和稳定的 `run` 标识提交有序计划。步骤 ID 在计划内唯一，输入应包含足以区分版本的内容或不可变引用。重启后可以再次提交相同计划，修改顺序、增删步骤或变更输入需要新的 `run`。工作流不会自动写进聊天历史。显式调用 `ask` 仍按原规则记录对话。
+
+```rust
+use agent_harness::{Channel, Harness, Key, Step};
+# let dir = tempfile::tempdir().unwrap();
+# let path = dir.path().join("jobs.sqlite");
+let key = Key::new("team", "owner", Channel::Topic, "documents");
+let mut db = Harness::open(&path)?;
+let plan = [
+    Step { id: "a".into(), input: "first".into() },
+    Step { id: "b".into(), input: "second".into() },
+];
+db.start_workflow(&key, "normalize-v1", &plan)?;
+db.run_step(&key, "normalize-v1", |_, step, _| Ok(step.input.to_uppercase()))?;
+drop(db);
+
+let mut db = Harness::open(&path)?;
+let next = db.run_step(&key, "normalize-v1", |_, step, _| Ok(step.input.to_uppercase()))?;
+assert_eq!(next.unwrap().id, "b");
+assert!(db.claim_step(&key, "normalize-v1")?.is_none());
+# Ok::<(), agent_harness::Error>(())
+```
+
+`run_step` 每次最多执行一步。宿主负责安排下一次调用、执行超时与停止。回调在事务外运行，第三个参数 `effect_id` 是该步骤的稳定幂等键。传给支持幂等的外部服务，或用作 ACP 的请求 ID。票据只用于本次领取，禁止交给模型或外部服务。大文件建议持久保存后仅记录不可变引用，输入与输出会写入 SQLite。
+
+重启后调用 `unfinished_workflows` 按工作区、用户和通道发现任务，`workflow` 读取步骤状态与已保存结果。遇到 `Pending` 时调用 `pending_step` 获取票据，先核对原执行，再通过 `update_step` 处理。
+
+| 状态 | 操作 |
+| --- | --- |
+| `Queued` | `claim_step` 领取最早未完成的一步。没有活动步骤时，`cancel_workflow` 可取消剩余任务。 |
+| `Opening` | 执行者先提交 `Dispatch`，成功后才能调用工具。确认原执行停止且尚未发送时使用 `Release`。 |
+| `Sent` | 用原回执 `Complete`。只有已确认执行终止且未产生副作用时才允许 `RetryAfterNoEffect`。核对后决定放弃时，`Abandon` 同时取消后续任务。 |
+| `Done` | 结果已保存，领取时自动跳过。全部完成返回 `None`。 |
+| `Cancelled` 或 `Abandoned` | 任务终止，重提相同计划不会重置。 |
+
+超时、异常退出、回调报错或本地提交失败都无法证明外部操作没有发生。库不会自动重发不确定的步骤，也无法保证第三方服务只写入一次。检查点只覆盖宿主显式划分的步骤。
 
 ## 记忆与权限
 

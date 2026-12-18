@@ -5,6 +5,10 @@ mod domain;
 pub mod memory;
 pub mod ports;
 mod telemetry;
+mod workflow;
+pub use workflow::{
+    Checkpoint, PendingStep, Step, StepAction, StepClaim, StepResult, UnfinishedWorkflow,
+};
 
 #[cfg(feature = "acp")]
 pub use adapters::acp;
@@ -25,6 +29,10 @@ pub use application::Harness;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("workflow not found")]
+    WorkflowMissing,
+    #[error("workflow id was already used with a different plan")]
+    PlanConflict,
     #[error("identifier or text is empty, malformed, or too long")]
     Invalid,
     #[error("access denied")]

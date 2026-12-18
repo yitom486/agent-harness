@@ -1,12 +1,44 @@
 //! Native host API. No network listener or application daemon.
 pub use agent_harness::acp::{CancellationToken, SharedAcp};
-use agent_harness::{Channel, Harness, Key, Ticket, acp::AcpEngineConfig};
+use agent_harness::{Channel, Harness, Key, Step, StepAction, Ticket, acp::AcpEngineConfig};
 use agentpools_acp_engine::AcpEngineAgentOptions;
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Command {
+    StartWorkflow {
+        key: Key,
+        run: String,
+        steps: Vec<Step>,
+    },
+    Workflow {
+        key: Key,
+        run: String,
+    },
+    ClaimStep {
+        key: Key,
+        run: String,
+    },
+    PendingStep {
+        key: Key,
+        run: String,
+    },
+    UpdateStep {
+        key: Key,
+        run: String,
+        ticket: Ticket,
+        action: StepAction,
+    },
+    CancelWorkflow {
+        key: Key,
+        run: String,
+    },
+    UnfinishedWorkflows {
+        workspace: String,
+        principal: String,
+        channel: Channel,
+    },
     TurnCounts {
         key: Key,
     },
@@ -136,6 +168,22 @@ impl Command {
     ) -> std::result::Result<String, Failure> {
         use Command::*;
         match self {
+            StartWorkflow { key, run, steps } => encode(db.start_workflow(&key, &run, &steps)?),
+            Workflow { key, run } => encode(db.workflow(&key, &run)?),
+            ClaimStep { key, run } => encode(db.claim_step(&key, &run)?),
+            PendingStep { key, run } => encode(db.pending_step(&key, &run)?),
+            UpdateStep {
+                key,
+                run,
+                ticket,
+                action,
+            } => encode(db.update_step(&key, &run, &ticket, action)?),
+            CancelWorkflow { key, run } => encode(db.cancel_workflow(&key, &run)?),
+            UnfinishedWorkflows {
+                workspace,
+                principal,
+                channel,
+            } => encode(db.unfinished_workflows(&workspace, &principal, channel)?),
             TurnCounts { key } => encode(db.turn_counts(&key)?),
             Ask {
                 key,

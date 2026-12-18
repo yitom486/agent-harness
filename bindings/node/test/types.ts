@@ -32,3 +32,9 @@ shared.run({ op: 'runNext', key, engine })
 // @ts-expect-error only ACP execution methods belong to the shared handle
 shared.run({ op: 'history', key })
 const closed: Promise<void> = shared.close()
+const run = { key, run: 'r' }
+const started: Promise<null> = db.run({ op: 'startWorkflow', ...run, steps: [{ id: 'x', input: 'a' }] })
+const claim: Promise<import('..').StepClaim | null> = db.run({ op: 'claimStep', ...run })
+db.run({ op: 'updateStep', ...run, ticket: 'opaque', action: { complete: { output: 'saved' } } })
+// @ts-expect-error no unconditional retry
+db.run({ op: 'updateStep', ...run, ticket: 'opaque', action: 'retry' })

@@ -1,6 +1,7 @@
 //! Storage-independent input validation and use cases.
 mod execution;
 mod memory;
+mod workflow;
 
 use crate::{
     Channel, Claim, Error, Key, Pending, Result, Start, State, Ticket, Turn, TurnCounts,

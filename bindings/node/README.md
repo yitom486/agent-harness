@@ -79,3 +79,21 @@ try {
 ```
 
 通过 Chord 的 Context 传递取消信号和 Pi Telemetry 上下文。默认上下文不导出追踪。适配器使用固定操作名，不把检索词、记忆和身份写进追踪属性。宿主自行配置的其他拦截器和导出器需单独审核。
+
+## 工作流恢复
+
+通过可信宿主的 `db.run` 执行[步骤级恢复](../../README.md#步骤级恢复)。每次只领取一步。下面的 `execute` 由宿主提供，返回非空字符串，使用 `effectId` 去重。
+
+```ts
+const job = { key, run: 'normalize-v1' }
+await db.run({ op: 'startWorkflow', ...job, steps })
+const claim = await db.run({ op: 'claimStep', ...job })
+if (claim) {
+  const update = { op: 'updateStep' as const, ...job, ticket: claim.ticket }
+  await db.run({ ...update, action: 'dispatch' })
+  const output = await execute(claim.step, claim.effectId)
+  await db.run({ ...update, action: { complete: { output } } })
+}
+```
+
+重启后通过 `unfinishedWorkflows`、`workflow` 和 `pendingStep` 核对进度。如果步骤只调用一次 ACP 且使用 `effectId` 作为 `request`，可以先查该会话的 `status`，用已经完成的原回复补录结果。不要在异常处理里自动释放或重发。

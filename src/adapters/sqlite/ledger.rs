@@ -6,7 +6,7 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-fn decode_state(phase: &str, output: Option<String>) -> Result<State> {
+pub(super) fn decode_state(phase: &str, output: Option<String>) -> Result<State> {
     match (phase, output) {
         ("queued", None) => Ok(State::Queued),
         ("opening", None) => Ok(State::Opening),

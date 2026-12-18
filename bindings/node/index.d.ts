@@ -36,7 +36,25 @@ type Prompt = Agent & { request: string; input: string }
 type Tool = Scoped & { server: string; tool: string }
 
 export type TurnCounts = Record<State['kind'], number>
+export type Step = { id: string; input: string }
+export type Checkpoint = { id: string; state: State }
+export type StepClaim = { step: Step; effectId: string; ticket: string }
+export type PendingStep = { id: string; effectId: string; ticket: string; dispatched: boolean }
+export type StepAction =
+  | 'dispatch'
+  | 'release'
+  | 'retryAfterNoEffect'
+  | 'abandon'
+  | { complete: { output: string } }
+type Workflow = Scoped & { run: string }
 type Operations = {
+  startWorkflow: [Workflow & { steps: Step[] }, null]
+  workflow: [Workflow, Checkpoint[]]
+  claimStep: [Workflow, StepClaim | null]
+  pendingStep: [Workflow, PendingStep | null]
+  updateStep: [Workflow & { ticket: string; action: StepAction }, null]
+  cancelWorkflow: [Workflow, null]
+  unfinishedWorkflows: [Scope, { name: string; run: string }[]]
   turnCounts: [Scoped, TurnCounts]
   ask: [Prompt, string]
   enqueue: [Prompt, State]

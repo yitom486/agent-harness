@@ -125,6 +125,41 @@ class HarnessTests(unittest.TestCase):
         (ROOT / "bindings/node/agent-harness.node").exists(),
         "build the Node binding first",
     )
+    def test_workflow_resumes_across_languages(self):
+        scope = {"key": self.key, "run": "pipeline"}
+        steps = [{"id": name, "input": name} for name in ("first", "next")]
+        self.db.run(dict(scope, op="startWorkflow", steps=steps))
+        claim = self.db.run(dict(scope, op="claimStep"))
+        self.db.run(dict(scope, op="updateStep", ticket=claim["ticket"], action="dispatch"))
+        output = subprocess.check_output(
+            [
+                "node",
+                "-e",
+                """
+const {Harness}=require(process.argv[1])
+const db=new Harness(process.argv[2])
+const scope=JSON.parse(process.argv[3])
+async function finish() {
+  const {ticket,effectId}=await db.run({...scope,op:'pendingStep'})
+  await db.run({...scope,op:'updateStep',ticket,action:{complete:{output:'saved'}}})
+  console.log(effectId)
+}
+finish()
+""",
+                str(ROOT / "bindings/node"),
+                str(self.path),
+                json.dumps(scope),
+            ],
+            timeout=10,
+            text=True,
+        )
+        self.assertEqual(output.strip(), claim["effectId"])
+        self.assertEqual(self.db.run(dict(scope, op="workflow"))[0]["state"]["output"], "saved")
+        next_step = self.db.run(dict(scope, op="claimStep"))
+        self.assertEqual(next_step["step"]["id"], "next")
+        with self.assertRaises(RuntimeError):
+            self.db.run(dict(scope, op="updateStep", ticket=claim["ticket"], action="release"))
+
     def test_read_from_node(self):
         self.db.run(
             {
