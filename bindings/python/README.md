@@ -13,6 +13,8 @@ counts = db.run({"op": "turnCounts", "key": key})
 
 `run` 使用同步调用，在 Rust 工作期间释放 GIL。Python 和 Node 使用相同的命令结构和数据库。可信宿主负责身份、数据库路径、引擎参数和恢复票据。禁止直接转发外部命令。取消由调用方创建 `Cancellation()`，传给 `run(command, token)`，在另一线程调用 `token.cancel()`，随后等待原调用结束。已经提交的数据库操作不会回滚。
 
+宿主通过 `remember` 保存笔记，用 `searchMemory`（可选 `allTerms`）和 `getMemory` 查询。结果中的 `author` 表示最近编辑者类别，`request` 和 `updatedRequest` 指向原始和最近编辑依据。纠错调用 `reviseMemory`，传入 `key`、已完成的 `request`、`id`、`revision` 和 `text`。按版本删除调用 `forgetRevision`，传入 `key`、`id` 和 `revision`。版本过期时纠错返回空值，删除返回假。宿主命令不可直接交给智能体，受限写入见[记忆与权限](../../README.md#记忆与权限)。
+
 已确认支持多个原生会话的智能体可用 `with db.share_acp(options) as bridge`。options 固定 workspace、principal、profile 和 engine。bridge 支持 ask、enqueue、runNext，不再接收 profile 或 engine。退出上下文时会拒绝新调用、取消并等待在途请求、释放桥接进程。Pi Native 使用普通的 `db.run`。
 
 在仓库根目录构建，测试前先安装 tests/fixtures 的依赖。跨语言测试还需先构建 Node 原生模块。

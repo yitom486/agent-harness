@@ -8,7 +8,7 @@ mod workflow;
 
 pub struct SqliteStore(Connection);
 const APPLICATION_ID: i32 = 0x41474831;
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 
 fn transaction(db: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
     Ok(db.transaction_with_behavior(TransactionBehavior::Immediate)?)
@@ -57,13 +57,23 @@ impl SqliteStore {
         if version < 6 {
             tx.execute_batch(include_str!("../../migrations/006.sql"))?;
         }
+        if version < 7 {
+            tx.execute_batch(include_str!("../../migrations/007.sql"))?;
+        }
         tx.commit()?;
         Ok(Self(db))
     }
 
     #[cfg(feature = "mcp")]
-    pub(crate) fn open_readonly(path: impl AsRef<Path>) -> Result<Self> {
-        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    pub(crate) fn open_existing(path: impl AsRef<Path>, writable: bool) -> Result<Self> {
+        use rusqlite::OpenFlags;
+        let flags = if writable {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        };
+        let db = Connection::open_with_flags(path, flags)?;
+        db.pragma_update(None, "foreign_keys", true)?;
         db.busy_timeout(Duration::from_secs(5))?;
         let id: i32 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
         let version: i32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;

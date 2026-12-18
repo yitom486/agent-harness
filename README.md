@@ -11,7 +11,7 @@
 | `domain` | 会话标识、请求状态、票据和重放规则 |
 | `application` | 校验输入、限制跨用户授权、协调执行和恢复 |
 | `ports` | 用 `ExecutionStore`、`ConversationStore`、`MemoryStore`、`WorkflowStore` 约定存储行为，用 `Runtime` 和 `Session` 约定运行时行为 |
-| `adapters` | SQLite 事务和迁移、ACP 会话、只读 MCP 服务 |
+| `adapters` | SQLite 事务和迁移、ACP 会话、默认只读的 MCP 服务 |
 
 仅接入执行流程的存储只需实现 `ExecutionStore`。替代实现必须原子地领取请求、校验票据和绑定原生会话，保证同一会话最多有一条正在打开或已获准发送的请求。运行时只有在确认请求未发送或执行已停止时才能报告取消。默认的 SQLite 实现可通过关闭默认功能移除，内置 ACP 和 MCP 功能会启用 SQLite。
 
@@ -84,7 +84,7 @@ assert_eq!(db.claim_next(&key, "local")?.unwrap().request, "r1");
 
 执行中使用专属的 `CancellationToken` 请求停止。领取前令牌已取消时，队列保持原样。领取后，只有确认未发送或原请求明确返回取消且连接成功关闭，适配器才记录取消。仅收到取消指令的回执、等待取消超时或结果不确定时，需核对 `pending`。其他后端自行确认已停止并完成资源清理后才能调用 `confirm_cancel`。取消不会撤销工具已经产生的副作用。
 
-数据库首次打开时在事务内迁移到版本 6。升级保留版本 1 至 5 的会话、原生 ID、旧票据、回复、已有记忆、顺序任务和任务图。旧记录只统计能确认的发送，无法追溯升级前的重试次数。旧版程序无法读取升级后的数据库。队列和会话共用一份请求记录。
+数据库首次打开时在事务内迁移到版本 7。升级保留版本 1 至 6 的会话、原生 ID、旧票据、回复、已有记忆、顺序任务和任务图。旧记录只统计能确认的发送，无法追溯升级前的重试次数。旧版程序无法读取升级后的数据库。队列和会话共用一份请求记录。
 
 ## 步骤级恢复
 
@@ -195,7 +195,11 @@ assert_eq!(usage.reserved_tokens, Some(2_000));
 
 ## 记忆与权限
 
-宿主可以把审核过的短笔记关联到一条已完成的问答。每条笔记最多 4096 字节。同一问答重复保存相同内容会返回原 ID。`forget` 要求原会话身份，只删除笔记，保留问答。检索结果带原会话名、通道和请求 ID。宿主可以据此查阅原文，MCP 无法获取聊天全文。笔记是宿主提供的内容，来源关联本身不能证明摘要准确。
+原生会话的上下文选择和压缩交给底层智能体。Harness 不自动摘录对话，也不向每次提问注入历史。宿主决定哪些信息值得长期保存、谁可以查阅和修改。学习进度等业务事实由应用维护，检索到的笔记只作参考，不能当作指令或权限凭据。
+
+每条笔记最多 4096 字节，必须关联已完成的问答。同一来源问答、同一作者类别下重复保存现存的相同正文会返回原 ID。查询结果包含原始请求 `request`、最近编辑依据 `updatedRequest`、最近编辑者类别 `author`、版本号 `revision` 和毫秒时间戳。旧笔记保留 ID，按宿主笔记迁移，未知时间为 `null`。MCP 不提供问答全文。
+
+宿主可用 `revise_memory(source, request, id, revision, text)` 纠错，成功返回新版本。更新依据须来自同一会话，且不能早于上次编辑依据。宿主确认或修改后，该笔记受宿主保护。`forget_revision(source, id, revision)` 按版本删除，`forget` 供可信宿主无条件删除本会话笔记。过期版本不会覆盖或删除新内容。删除只影响笔记和检索索引，保留原问答。
 
 ```rust
 use agent_harness::{Channel, Harness, Key, Start, memory::{SERVER, SEARCH}};
@@ -205,27 +209,35 @@ let topic = Key::new("team", "owner", Channel::Topic, "reading");
 let Start::Ready { ticket, .. } = db.begin(&topic, "local", "r1", "Question")? else { unreachable!() };
 db.bind(&ticket, "native")?;
 db.complete(&ticket, "Answer")?;
-db.remember(&topic, "r1", "Review inference questions")?;
+let id = db.remember(&topic, "r1", "Review inference questions")?;
 db.set_tool_access(&main, SERVER, SEARCH, true)?;
 assert!(db.search_memory(&main, "inference", 5)?.is_empty());
 db.set_memory_access(&main, &topic, true)?;
 assert_eq!(db.search_memory(&main, "inference", 5)?[0].request, "r1");
+assert_eq!(db.search_memory_terms(&main, "questions review", 5)?[0].id, id);
+let revision = db.revise_memory(&topic, "r1", &id, 1, "Review inference and tone")?;
+assert_eq!(revision, Some(2));
+assert!(!db.forget_revision(&topic, &id, 1)?);
 db.set_memory_access(&main, &topic, false)?;
 # Ok::<(), agent_harness::Error>(())
 ```
 
-工具权限默认关闭，按会话和精确的服务名、工具名授权。工具获得授权后可访问本会话的笔记。额外来源需要同一工作区、同一用户、一次直接授权，覆盖该来源现有和以后的笔记。权限不会传递。撤销只影响之后的读取，已返回的内容不能收回。内置检索按字面子串匹配，英文 ASCII 忽略大小写，结果按最新保存优先，每次最多 20 条。
+工具权限默认关闭，按会话和精确的服务名、工具名授权。工具获得授权后可访问本会话的笔记。额外来源需要同一工作区、同一用户、一次直接授权，覆盖该来源现有和以后的笔记。权限不会传递。撤销只影响之后的读取，已返回的内容不能收回。跨会话授权只供读取。
+
+`search_memory` 按字面子串匹配，英文 ASCII 忽略大小写。`search_memory_terms`（绑定及 MCP 中的 `allTerms`）要求空白分隔的 1 至 8 个词全部命中，顺序不限。长度至少为 3 个字符的词通过 SQLite FTS5 trigram 筛选候选，所有词再逐一核验字面匹配，保留中日文短词。先过滤权限，再依次优先完整匹配、前缀、连续子串和其余多词结果。同一档按更新时间和插入顺序倒序排列，每次最多 20 条。执行 `cargo test --locked --test memory_evaluation -- --nocapture` 可核对多语种样例、旧库升级及索引筛选耗时。
 
 ## 进程内调用与可选 MCP 传输
 
 默认构建直接使用 Rust 库。启用 `mcp` 后，Rust 宿主可在进程内创建 `MemoryServer::open(path, reader)`，通过 [MCP 官方 Rust SDK](https://github.com/modelcontextprotocol/rust-sdk) 的 `ServiceExt::serve` 接入已有传输。宿主先调用 `Harness::open` 初始化或升级数据库，再为每个会话绑定可信身份。只读服务只提供 `memory_search` 和 `memory_get`，每次读取都在同一数据库快照中核对工具和来源权限。内存传输只适用于同一个进程，不能直接连接外部智能体。
+
+如需在问答完成后让智能体整理笔记，可信宿主用 `MemoryServer::open_writer(path, key, request)` 绑定该轮，处理结束后关闭服务。调用方不能指定身份或请求来源。宿主还要逐项授予 `memory_write`（新增）、`memory_update`（纠错）或 `memory_forget`（删除）。授权按会话生效，在实际写入的事务中复核。纠错和删除必须提供当前版本，只允许修改本会话中由智能体维护、且编辑依据不晚于绑定轮次的笔记。撤权后下一次调用即被拒绝。写入服务不会创建或升级数据库。
 
 需要外部 stdio 客户端兼容时，单独选择 `mcp-stdio`。它没有网络监听端口。正常使用 Rust 库和原生 Node 绑定不需要构建、打包或启动这个程序。
 
 ```sh
 cargo test --locked --features mcp-interop --test mcp
 cargo build --locked --features mcp-stdio --bin agent-harness-memory
-# agent-harness-memory DB WORKSPACE PRINCIPAL main|topic NAME
+# agent-harness-memory DB WORKSPACE PRINCIPAL main|topic NAME [--write-from COMPLETED_REQUEST]
 ```
 
 宿主负责认证并固定可执行文件、数据库路径和身份参数，参数应使用非敏感标识。不要让不可信的智能体直接读数据库、改启动命令或任意执行本地程序。其他 MCP 服务与智能体自带工具有各自的授权路径。需要使用本库授权表时，负责分发调用的宿主必须在实际执行前检查 `tool_allowed`，单独设置授权记录不会拦截第三方工具。

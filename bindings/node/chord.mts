@@ -11,7 +11,10 @@ const counts = obj({
   abandoned: count,
   cancelled: count,
 })
-const note = obj({ id: str(), text: str(), channel: str(), name: str(), request: str() })
+const note = obj({
+  id: str(), text: str(), channel: str(), name: str(), request: str(),
+  updatedRequest: str(), author: str(), revision: int({ min: 1 }),
+})
 
 /** A single trusted local host binds the reader. Callers cannot select an identity. */
 export const Conversation = local('agent-harness.conversation', {
@@ -36,7 +39,11 @@ export function conversationFacet(db: Harness, reader: Key) {
       search: ({ query, limit }, context) =>
         traceIn(
           { name: 'harness.memory_search' },
-          (child) => db.run({ op: 'searchMemory', key, query, limit }, child.abortSignal),
+          async (child) => {
+            const notes = await db.run({ op: 'searchMemory', key, query, limit }, child.abortSignal)
+            return notes.map(({ id, text, channel, name, request, updatedRequest, author, revision }) =>
+              ({ id, text, channel, name, request, updatedRequest, author, revision }))
+          },
           context,
         ),
     }))

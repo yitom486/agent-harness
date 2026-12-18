@@ -153,6 +153,7 @@ fn server_cannot_create_or_migrate_a_database() {
     old.execute_batch(include_str!("../src/migrations/002.sql"))
         .unwrap();
     assert!(MemoryServer::open(&file, key.clone()).is_err());
+    assert!(MemoryServer::open_writer(&file, key.clone(), "missing").is_err());
     assert_eq!(
         old.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
             .unwrap(),
@@ -165,4 +166,208 @@ fn server_cannot_create_or_migrate_a_database() {
         .unwrap();
     assert!(upgraded.search_memory(&key, "test", 1).unwrap().is_empty());
     assert!(MemoryServer::open(&file, key).is_ok());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn memory_editor_has_live_grants_but_never_edits_other_sources() {
+    tokio::time::timeout(std::time::Duration::from_secs(15), exercise_editor())
+        .await
+        .unwrap();
+}
+
+async fn exercise_editor() {
+    use agent_harness::{
+        mcp::MemoryServer,
+        memory::{FORGET, UPDATE, WRITE},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("notes");
+    let owner = Key::new("w", "alice", Channel::Topic, "reading");
+    let reader = Key::new("w", "alice", Channel::Main, "main");
+    assert!(MemoryServer::open_writer(&file, owner.clone(), "a").is_err());
+    assert!(!file.exists());
+    let mut db = Harness::open(&file).unwrap();
+    assert!(MemoryServer::open_writer(&file, owner.clone(), "a").is_err());
+    for (source, thread) in [(&owner, "1"), (&reader, "2")] {
+        let Start::Ready { ticket, .. } = db.begin(source, "r", "a", "private question").unwrap()
+        else {
+            panic!()
+        };
+        db.bind(&ticket, thread).unwrap();
+        db.complete(&ticket, "private answer").unwrap();
+    }
+    let host_id = db.remember(&owner, "a", "host note").unwrap();
+    let open = |server: MemoryServer| async move {
+        let (a, b) = tokio::io::duplex(32768);
+        let handle = tokio::spawn(async move {
+            server.serve(a).await.unwrap().waiting().await.unwrap();
+        });
+        (().serve(b).await.unwrap(), handle)
+    };
+    let (writer, task) = open(MemoryServer::open_writer(&file, owner.clone(), "a").unwrap()).await;
+    let write = || call(WRITE, json!({"text":"N3 読解 練習問題"}));
+    assert!(writer.list_all_tools().await.unwrap().is_empty());
+    assert!(writer.call_tool(write()).await.is_err());
+    db.set_tool_access(&owner, SERVER, WRITE, true).unwrap();
+    assert_eq!(writer.list_all_tools().await.unwrap().len(), 1);
+    let spoof = writer
+        .call_tool(call(WRITE, json!({"request":"a","text":"injected"})))
+        .await
+        .unwrap();
+    assert_eq!(spoof.is_error, Some(true));
+    let id = writer
+        .call_tool(write())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        writer
+            .call_tool(write())
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap()["id"],
+        id
+    );
+    let revise = |id: &str, v: u32| {
+        call(
+            UPDATE,
+            json!({"id":id,"revision":v,"text":"N3 文法 練習問題"}),
+        )
+    };
+    let forget = |id: &str, v: u32| call(FORGET, json!({"id":id,"revision":v}));
+    assert!(writer.call_tool(revise(&id, 1)).await.is_err());
+    for source in [&owner, &reader] {
+        for tool in [SEARCH, GET, UPDATE, FORGET] {
+            db.set_tool_access(source, SERVER, tool, true).unwrap();
+        }
+    }
+    let (read_only, ro) = open(MemoryServer::open(&file, owner.clone()).unwrap()).await;
+    assert_eq!(read_only.list_all_tools().await.unwrap().len(), 2);
+    assert!(read_only.call_tool(write()).await.is_err());
+    let (main, mt) = open(MemoryServer::open_writer(&file, reader.clone(), "a").unwrap()).await;
+    db.set_memory_access(&reader, &owner, true).unwrap();
+    let search = || call(SEARCH, json!({"query":"練習問題 N3","allTerms":true}));
+    let data = main
+        .call_tool(search())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(data["memories"][0]["author"], "agent");
+    assert_eq!(data["memories"][0]["id"], id);
+    assert!(!data.to_string().contains("private"));
+    for (client, protected) in [(&main, id.as_str()), (&writer, host_id.as_str())] {
+        assert_eq!(
+            client
+                .call_tool(revise(protected, 1))
+                .await
+                .unwrap()
+                .structured_content
+                .unwrap()["revision"],
+            Value::Null
+        );
+        assert_eq!(
+            client
+                .call_tool(forget(protected, 1))
+                .await
+                .unwrap()
+                .structured_content
+                .unwrap()["deleted"],
+            false
+        );
+    }
+    assert_eq!(
+        writer
+            .call_tool(revise(&id, 1))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap()["revision"],
+        2
+    );
+    assert_eq!(
+        writer
+            .call_tool(forget(&id, 1))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap()["deleted"],
+        false
+    );
+    db.set_tool_access(&owner, SERVER, FORGET, false).unwrap();
+    assert!(writer.call_tool(forget(&id, 2)).await.is_err());
+    assert_eq!(
+        db.get_memory(&owner, &id).unwrap().unwrap().text,
+        "N3 文法 練習問題"
+    );
+    db.set_tool_access(&owner, SERVER, FORGET, true).unwrap();
+    assert_eq!(
+        writer
+            .call_tool(forget(&id, 2))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap()["deleted"],
+        true
+    );
+    assert_eq!(
+        main.call_tool(search())
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap()["memories"],
+        json!([])
+    );
+    assert!(db.get_memory(&owner, &host_id).unwrap().is_some());
+
+    // Even a correct revision cannot let an earlier writer undo a later turn.
+    let Start::Ready { ticket, .. } = db.begin(&owner, "r", "b", "next").unwrap() else {
+        panic!()
+    };
+    assert!(MemoryServer::open_writer(&file, owner.clone(), "b").is_err());
+    db.bind(&ticket, "1").unwrap();
+    db.complete(&ticket, "done").unwrap();
+    let (latest, lt) = open(MemoryServer::open_writer(&file, owner.clone(), "b").unwrap()).await;
+    let saved = latest
+        .call_tool(write())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    let new_id = saved["id"].as_str().unwrap();
+    let result = writer
+        .call_tool(revise(new_id, 1))
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(result["revision"], Value::Null);
+    let result = writer
+        .call_tool(forget(new_id, 1))
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(result["deleted"], false);
+    assert_eq!(
+        db.revise_memory(&owner, "b", new_id, 1, "confirmed")
+            .unwrap(),
+        Some(2)
+    );
+    let result = latest
+        .call_tool(forget(new_id, 2))
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(result["deleted"], false);
+    for (client, handle) in [(writer, task), (read_only, ro), (main, mt), (latest, lt)] {
+        client.cancel().await.unwrap();
+        handle.await.unwrap();
+    }
 }

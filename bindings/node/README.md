@@ -26,6 +26,8 @@ const reply = await db.run({
 
 `codeMode` 向支持该扩展的智能体请求程序化工具调用。未声明支持能力时，测试使用的 ACP 桥保留原生工具模式。智能体负责执行环境及工具权限。配置值本身不能证明代码已执行。
 
+宿主通过 `remember` 保存笔记，用 `searchMemory`（可选 `allTerms`）和 `getMemory` 查询。结果中的 `author` 表示最近编辑者类别，`request` 和 `updatedRequest` 指向原始和最近编辑依据。纠错调用 `reviseMemory`，传入 `key`、已完成的 `request`、`id`、`revision` 和 `text`。按版本删除调用 `forgetRevision`，传入 `key`、`id` 和 `revision`。版本过期时纠错返回空值，删除返回假。宿主命令不可直接交给智能体，受限写入见[记忆与权限](../../README.md#记忆与权限)。
+
 应用认证用户后构造命令，按租户限制数据库路径、身份、工具、引擎配置和恢复票据。不要把整个 `run` 暴露给模型、浏览器或远程调用方。向模型暴露记忆时，由宿主注册受限的只读工具，调用 `searchMemory` 和 `getMemory`，绑定可信身份。只有宿主可以修改权限。
 
 ## 共享多会话连接

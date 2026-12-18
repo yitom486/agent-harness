@@ -1,6 +1,6 @@
 use crate::{
     Channel, Claim, Key, Pending, Result, Start, State, Ticket, Turn, TurnCounts, Unfinished,
-    memory::{Memory, MemoryQuery},
+    memory::{Author, Memory, MemoryQuery},
 };
 /// All operations are atomic. Only one opening or sent turn may exist per conversation.
 /// Reserve before opening, bind the exact thread before dispatch, and never expire sent turns.
@@ -39,7 +39,30 @@ pub trait MemoryStore {
     fn set_tool_access(&mut self, key: &Key, server: &str, tool: &str, allow: bool) -> Result<()>;
     fn tool_allowed(&self, key: &Key, server: &str, tool: &str) -> Result<bool>;
     fn set_memory_access(&mut self, reader: &Key, source: &Key, allow: bool) -> Result<()>;
-    fn remember(&mut self, source: &Key, request: &str, text: &str) -> Result<String>;
-    fn forget(&mut self, source: &Key, id: &str) -> Result<bool>;
+    /// Agent mutations require a live tool grant in the same transaction as the write.
+    fn remember(
+        &mut self,
+        source: &Key,
+        request: &str,
+        text: &str,
+        author: Author,
+    ) -> Result<String>;
+    fn revise(
+        &mut self,
+        source: &Key,
+        request: &str,
+        id: &str,
+        revision: u32,
+        text: &str,
+        author: Author,
+    ) -> Result<Option<u32>>;
+    /// Only the trusted host may omit a revision. An agent is bound to a completed turn.
+    fn forget(
+        &mut self,
+        source: &Key,
+        id: &str,
+        revision: Option<u32>,
+        agent_request: Option<&str>,
+    ) -> Result<bool>;
     fn read_notes(&self, reader: &Key, query: MemoryQuery<'_>) -> Result<Vec<Memory>>;
 }

@@ -90,3 +90,56 @@ fn only_finished_turns_can_be_curated_and_only_the_owner_can_forget() {
     assert!(db.search_memory(&origin, "note", 10).unwrap().is_empty());
     assert_eq!(db.history(&origin).unwrap().len(), 1);
 }
+
+#[test]
+fn corrections_keep_provenance_and_stale_writers_cannot_delete_newer_notes() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let source = Key::new("w", "user", Channel::Topic, "notes");
+    let mut db = Harness::open(&path).unwrap();
+    done(&mut db, &source, "thread");
+    db.set_tool_access(&source, SERVER, GET, true).unwrap();
+    db.set_tool_access(&source, SERVER, SEARCH, true).unwrap();
+    let id = db.remember(&source, "turn", "obsolete phrase").unwrap();
+    let original = db.get_memory(&source, &id).unwrap().unwrap();
+    assert_eq!(original.revision, 1);
+    assert!(original.created_at_ms.is_some());
+    let Start::Ready { ticket, .. } = db.begin(&source, "local", "followup", "private").unwrap()
+    else {
+        panic!()
+    };
+    db.bind(&ticket, "thread").unwrap();
+    assert!(matches!(
+        db.revise_memory(&source, "followup", &id, 1, "updated"),
+        Err(Error::MissingSource)
+    ));
+    db.complete(&ticket, "confirmed").unwrap();
+    assert_eq!(
+        db.revise_memory(&source, "followup", &id, 1, "updated")
+            .unwrap(),
+        Some(2)
+    );
+    let mut other = Harness::open(&path).unwrap();
+    assert_eq!(
+        other
+            .revise_memory(&source, "turn", &id, 1, "stale")
+            .unwrap(),
+        None
+    );
+    assert!(!other.forget_revision(&source, &id, 1).unwrap());
+    let note = other.get_memory(&source, &id).unwrap().unwrap();
+    assert_eq!(note.request, "turn");
+    assert_eq!(note.updated_request, "followup");
+    assert_eq!(note.revision, 2);
+    assert_eq!(note.text, "updated");
+    assert!(note.updated_at_ms >= original.created_at_ms);
+    assert!(
+        other
+            .search_memory(&source, "obsolete", 5)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(other.forget_revision(&source, &id, 2).unwrap());
+    assert!(db.search_memory(&source, "updated", 5).unwrap().is_empty());
+    assert_eq!(db.history(&source).unwrap().len(), 2);
+}

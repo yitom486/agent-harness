@@ -83,7 +83,19 @@ class HarnessTests(unittest.TestCase):
                 "allow": True,
             }
         )
-        self.assertEqual(Harness(self.path).run(query)["text"], "中文メモ")
+        saved = Harness(self.path).run(query)
+        self.assertEqual(saved["text"], "中文メモ")
+        self.assertEqual(saved["author"], "host")
+        self.assertEqual(saved["revision"], 1)
+        self.assertGreater(saved["createdAtMs"], 0)
+        edit = dict(query, op="reviseMemory", request="one", revision=1, text="訂正")
+        self.assertEqual(self.db.run(edit), 2)
+        self.assertIsNone(self.db.run(edit))
+        self.assertEqual(self.db.run(query)["text"], "訂正")
+        delete = dict(query, op="forgetRevision", revision=1)
+        self.assertFalse(self.db.run(delete))
+        self.assertTrue(self.db.run(dict(delete, revision=2)))
+        self.assertIsNone(self.db.run(query))
 
     def test_closed_bridge_and_scope(self):
         with self.db.share_acp(self.opts) as bridge:
@@ -195,7 +207,9 @@ except RuntimeError as error:
         steps = [{"id": name, "input": name} for name in ("first", "next")]
         self.db.run(dict(scope, op="startWorkflow", steps=steps))
         claim = self.db.run(dict(scope, op="claimStep"))
-        self.db.run(dict(scope, op="updateStep", ticket=claim["ticket"], action="dispatch"))
+        self.db.run(
+            dict(scope, op="updateStep", ticket=claim["ticket"], action="dispatch")
+        )
         output = subprocess.check_output(
             [
                 "node",
@@ -219,11 +233,15 @@ finish()
             text=True,
         )
         self.assertEqual(output.strip(), claim["effectId"])
-        self.assertEqual(self.db.run(dict(scope, op="workflow"))[0]["state"]["output"], "saved")
+        self.assertEqual(
+            self.db.run(dict(scope, op="workflow"))[0]["state"]["output"], "saved"
+        )
         next_step = self.db.run(dict(scope, op="claimStep"))
         self.assertEqual(next_step["step"]["id"], "next")
         with self.assertRaises(RuntimeError):
-            self.db.run(dict(scope, op="updateStep", ticket=claim["ticket"], action="release"))
+            self.db.run(
+                dict(scope, op="updateStep", ticket=claim["ticket"], action="release")
+            )
 
     @unittest.skipUnless(
         (ROOT / "bindings/node/agent-harness.node").exists(),

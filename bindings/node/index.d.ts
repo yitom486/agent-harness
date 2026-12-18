@@ -18,7 +18,16 @@ export type Engine = {
   timeouts?: { handshakeMs?: number; promptMs?: number; closeMs?: number; promptIdleMs?: number }
 }
 export type Turn = { request: string; input: string; output: string }
-export type Memory = Pick<Key, 'name' | 'channel'> & { request: string; id: string; text: string }
+export type Memory = Pick<Key, 'name' | 'channel'> & {
+  id: string
+  text: string
+  request: string
+  updatedRequest: string
+  author: 'host' | 'agent'
+  revision: number
+  createdAtMs: number | null
+  updatedAtMs: number | null
+}
 export type State =
   | { kind: 'queued' | 'opening' | 'sent' | 'cancelled' | 'abandoned' }
   | { kind: 'done'; output: string }
@@ -106,11 +115,13 @@ type Operations = {
   list: [Scope, string[]]
   unfinished: [Scope, Unfinished[]]
   remember: [Scoped & { request: string; text: string }, string]
+  reviseMemory: [Scoped & { request: string; id: string; revision: number; text: string }, number | null]
+  forgetRevision: [Scoped & { id: string; revision: number }, boolean]
   forget: [Scoped & { id: string }, boolean]
   setToolAccess: [Tool & { allow: boolean }, null]
   toolAllowed: [Tool, boolean]
   setMemoryAccess: [Scoped & { source: Key; allow: boolean }, null]
-  searchMemory: [Scoped & { query: string; limit: number }, Memory[]]
+  searchMemory: [Scoped & { query: string; limit: number; allTerms?: boolean }, Memory[]]
   getMemory: [Scoped & { id: string }, Memory | null]
 }
 export type Command = { [K in keyof Operations]: { op: K } & Operations[K][0] }[keyof Operations]

@@ -12,6 +12,11 @@ const reply: Promise<string> = db.run({
 })
 const status: Promise<State | null> = db.run({ op: 'status', key, request: '1' })
 const notes: Promise<Memory[]> = db.run({ op: 'searchMemory', key, query: 'topic', limit: 5 })
+const revision: Promise<number | null> = db.run({
+  op: 'reviseMemory', key, request: '1', id: 'n', revision: 1, text: 'corrected',
+})
+// @ts-expect-error deletion by revision requires the expected version
+db.run({ op: 'forgetRevision', key, id: 'n' })
 // @ts-expect-error missing request id
 db.run({ op: 'ask', key, engine, profile: 'a', input: 'hello' })
 // @ts-expect-error missing source identity

@@ -113,6 +113,18 @@ pub enum Command {
         request: String,
         text: String,
     },
+    ReviseMemory {
+        key: Key,
+        request: String,
+        id: String,
+        revision: u32,
+        text: String,
+    },
+    ForgetRevision {
+        key: Key,
+        id: String,
+        revision: u32,
+    },
     Forget {
         key: Key,
         id: String,
@@ -137,6 +149,8 @@ pub enum Command {
         key: Key,
         query: String,
         limit: u8,
+        #[serde(default, rename = "allTerms")]
+        all_terms: bool,
     },
     GetMemory {
         key: Key,
@@ -281,6 +295,16 @@ impl Command {
                 channel,
             } => encode(db.unfinished(&workspace, &principal, channel)?),
             Remember { key, request, text } => encode(db.remember(&key, &request, &text)?),
+            ReviseMemory {
+                key,
+                request,
+                id,
+                revision,
+                text,
+            } => encode(db.revise_memory(&key, &request, &id, revision, &text)?),
+            ForgetRevision { key, id, revision } => {
+                encode(db.forget_revision(&key, &id, revision)?)
+            }
             Forget { key, id } => encode(db.forget(&key, &id)?),
             SetToolAccess {
                 key,
@@ -292,7 +316,16 @@ impl Command {
             SetMemoryAccess { key, source, allow } => {
                 encode(db.set_memory_access(&key, &source, allow)?)
             }
-            SearchMemory { key, query, limit } => encode(db.search_memory(&key, &query, limit)?),
+            SearchMemory {
+                key,
+                query,
+                limit,
+                all_terms,
+            } => encode(if all_terms {
+                db.search_memory_terms(&key, &query, limit)?
+            } else {
+                db.search_memory(&key, &query, limit)?
+            }),
             GetMemory { key, id } => encode(db.get_memory(&key, &id)?),
         }
     }
