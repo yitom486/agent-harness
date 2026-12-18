@@ -1,10 +1,12 @@
-# Python 原生绑定
+# TurnForge for Python
+
+从 [GitHub Releases](https://github.com/yitom486/turnforge/releases) 下载匹配平台的 wheel，运行 `python -m pip install ./turnforge-0.1.3-*.whl`。
 
 使用 PyO3 和 maturin，最低 Python 3.10。Rust 和 Python 模块共同打包为 wheel，SQLite、会话权限与任务管理均在进程内执行。只有调用智能体时，才需要额外准备 ACP 桥和智能体程序。
 
 ```python
 from pathlib import Path
-from agent_harness import Harness
+from turnforge import Harness
 
 db = Harness(Path.cwd() / "private.sqlite")
 key = {"workspace": "team", "principal": "owner", "channel": "topic", "name": "reading"}
@@ -37,7 +39,7 @@ result = db.run(
 ```sh
 uvx maturin build --release --locked --manifest-path bindings/python/Cargo.toml --out target/wheels
 uv venv target/check-python
-uv pip install --python target/check-python/bin/python target/wheels/agent_harness-*.whl
+uv pip install --python target/check-python/bin/python target/wheels/turnforge-*.whl
 target/check-python/bin/python -I -m unittest discover -v -s bindings/python/tests
 ```
 

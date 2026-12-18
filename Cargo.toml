@@ -1,9 +1,12 @@
 [package]
-name = "agent-harness"
-version = "0.1.2"
+name = "turnforge"
+version = "0.1.3"
 edition = "2024"
-description = "Durable, scoped agent conversations and recoverable turn receipts"
-publish = false
+description = "TurnForge: durable agent workflows, scoped conversations and tool approvals with pluggable runtimes"
+repository = "https://github.com/yitom486/turnforge"
+readme = "README.md"
+publish = ["crates-io"]
+include = ["src/**", "Cargo.toml", "Cargo.lock", "README.md"]
 
 [features]
 default = ["sqlite"]
@@ -35,7 +38,7 @@ tempfile = "3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 
 [[bin]]
-name = "agent-harness-memory"
+name = "turnforge-memory"
 path = "src/bin/memory.rs"
 required-features = ["mcp-stdio"]
 

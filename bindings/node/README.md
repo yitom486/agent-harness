@@ -1,9 +1,11 @@
-# agent-harness for Node.js and Bun
+# TurnForge for Node.js and Bun
+
+从 [GitHub Releases](https://github.com/yitom486/turnforge/releases) 下载对应平台的安装包。Linux x86_64 用户可执行 `npm install ./turnforge-0.1.3-node-linux-x64-gnu.tgz`。
 
 这是可信宿主使用的原生模块。Node 和 Bun 通过 Node-API 加载 Rust 动态库。读取历史、队列、记忆与权限不启动子进程。运行智能体时使用宿主指定的 ACP 桥。模块不自带 Node、智能体、ACP 桥或独立的 Code Mode 服务。当前只制作本机构建包，需要与宿主平台和架构匹配。
 
 ```ts
-import { Harness, type Key } from 'agent-harness'
+import { Harness, type Key } from 'turnforge'
 const db = new Harness('/absolute/private/harness.sqlite')
 const key: Key = { workspace: 'team', principal: 'owner', channel: 'topic', name: 'reading' }
 const history = await db.run({ op: 'history', key })
@@ -80,12 +82,12 @@ try {
 
 `db.run({ op: 'turnCounts', key })` 读取该会话当前各状态的请求数量，无需安装 Chord。重复读取已完成请求不增加计数。
 
-可选入口 `agent-harness/chord.mjs` 使用 `@earendil-works/chord@1.10.0`。为每个可信会话创建独立本地宿主。装载时固定读者身份，只对宿主开放统计和经授权的记忆查询。请求发起者无法通过方法参数更换读者。不要把同一个本地宿主交给不同用户，或在热重载时将它改绑到另一用户。
+可选入口 `turnforge/chord.mjs` 使用 `@earendil-works/chord@1.10.0`。为每个可信会话创建独立本地宿主。装载时固定读者身份，只对宿主开放统计和经授权的记忆查询。请求发起者无法通过方法参数更换读者。不要把同一个本地宿主交给不同用户，或在热重载时将它改绑到另一用户。
 
 ```ts
 import { createHost } from '@earendil-works/chord'
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context'
-import { Conversation, conversationFacet } from 'agent-harness/chord.mjs'
+import { Conversation, conversationFacet } from 'turnforge/chord.mjs'
 
 const host = createHost({ onError: reportError })
 const ctx = BACKGROUND_CONTEXT

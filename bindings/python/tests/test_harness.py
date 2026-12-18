@@ -7,7 +7,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from agent_harness import Cancellation, Harness
+from turnforge import Cancellation, Harness
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURE = ROOT / "tests/fixtures"
@@ -78,7 +78,7 @@ class HarnessTests(unittest.TestCase):
             {
                 "op": "setToolAccess",
                 "key": self.key,
-                "server": "agent-harness-memory",
+                "server": "turnforge-memory",
                 "tool": "memory_get",
                 "allow": True,
             }
@@ -201,7 +201,7 @@ class HarnessTests(unittest.TestCase):
                     "-c",
                     """
 import json, sys
-from agent_harness import Harness
+from turnforge import Harness
 db = Harness(sys.argv[1])
 try:
     print(db.run(json.loads(sys.argv[2]))["step"]["id"])
@@ -253,7 +253,7 @@ except RuntimeError as error:
             self.db.run(dict(scope, op="claimStep"))
 
     @unittest.skipUnless(
-        (ROOT / "bindings/node/agent-harness.node").exists(),
+        (ROOT / "bindings/node/turnforge.node").exists(),
         "build the Node binding first",
     )
     def test_workflow_resumes_across_languages(self):
@@ -298,7 +298,7 @@ finish()
             )
 
     @unittest.skipUnless(
-        (ROOT / "bindings/node/agent-harness.node").exists(),
+        (ROOT / "bindings/node/turnforge.node").exists(),
         "build the Node binding first",
     )
     def test_read_from_node(self):

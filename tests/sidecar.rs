@@ -1,9 +1,9 @@
 #![cfg(feature = "acp")]
-use agent_harness::{
+use std::{fs, path::Path, time::Duration};
+use turnforge::{
     Channel, Error, Harness, Key,
     acp::{AcpEngineConfig, AcpError, CancellationToken},
 };
-use std::{fs, path::Path, time::Duration};
 
 fn config(dir: &Path) -> AcpEngineConfig {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -174,7 +174,7 @@ fn cancel_while_running(input: &str, queued: bool) -> (Harness, Key, Result<Stri
     if queued {
         assert_eq!(
             db.status(&key, "1").unwrap(),
-            Some(agent_harness::State::Cancelled)
+            Some(turnforge::State::Cancelled)
         );
         let next = db
             .run_next_acp(&key, "local", &cfg, &CancellationToken::default())
@@ -205,7 +205,7 @@ fn unconfirmed_cancellation_stays_pending() {
 #[test]
 #[ignore = "requires Node and the published ACP sidecar, see README"]
 fn durable_acp_retries_open_failure_and_resumes_without_repeating_prompts() {
-    use agent_harness::State;
+    use turnforge::State;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(dir.path());
     let token = CancellationToken::default();
@@ -261,7 +261,7 @@ fn next_task_can_resume_the_same_thread_after_cancellation() {
 #[test]
 #[ignore = "requires Node and the published ACP sidecar, see README"]
 fn shared_and_isolated_routes_share_receipts_but_never_share_owners() {
-    use agent_harness::acp::SharedAcp;
+    use turnforge::acp::SharedAcp;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(dir.path());
     let path = dir.path().join("db.sqlite");
@@ -325,7 +325,7 @@ fn shared_and_isolated_routes_share_receipts_but_never_share_owners() {
 #[test]
 #[ignore = "requires Node and the published ACP sidecar, see README"]
 fn workflow_deadline_cancels_acp_and_waits_for_cleanup() {
-    use agent_harness::{Step, WorkflowPolicy};
+    use turnforge::{Step, WorkflowPolicy};
     let root = tempfile::tempdir().unwrap();
     let cfg = config(root.path());
     let path = root.path().join("db");

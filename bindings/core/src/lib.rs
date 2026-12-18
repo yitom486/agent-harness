@@ -1,10 +1,10 @@
 //! Native host API. No network listener or application daemon.
-pub use agent_harness::acp::{CancellationToken, Events, Interaction, SharedAcp, interaction};
-use agent_harness::{
+use base64::{Engine, engine::general_purpose::STANDARD};
+pub use turnforge::acp::{CancellationToken, Events, Interaction, SharedAcp, interaction};
+use turnforge::{
     Image, MAX_IMAGE_BYTES, MAX_IMAGES,
     acp::{Control, Prompt},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -35,11 +35,11 @@ fn decode(images: Vec<ImageInput>) -> Result<Vec<Image>, Failure> {
         .collect()
 }
 
-use agent_harness::{
-    Channel, Harness, Key, Step, StepAction, Task, Ticket, WorkflowPolicy, acp::AcpEngineConfig,
-};
 use agentpools_acp_engine::AcpEngineAgentOptions;
 use serde::{Deserialize, Serialize};
+use turnforge::{
+    Channel, Harness, Key, Step, StepAction, Task, Ticket, WorkflowPolicy, acp::AcpEngineConfig,
+};
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
@@ -325,9 +325,9 @@ impl Command {
                 ticket,
                 action,
             } => {
-                let pending = db.pending(&key)?.ok_or(agent_harness::Error::Stale)?;
+                let pending = db.pending(&key)?.ok_or(turnforge::Error::Stale)?;
                 if pending.ticket != ticket {
-                    return Err(agent_harness::Error::Stale.into());
+                    return Err(turnforge::Error::Stale.into());
                 }
                 match action {
                     Recovery::Release => db.cancel_open(&ticket)?,

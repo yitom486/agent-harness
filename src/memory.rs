@@ -2,7 +2,7 @@
 use crate::Channel;
 use serde::Serialize;
 
-pub const SERVER: &str = "agent-harness-memory";
+pub const SERVER: &str = "turnforge-memory";
 pub const SEARCH: &str = "memory_search";
 pub const GET: &str = "memory_get";
 pub const WRITE: &str = "memory_write";

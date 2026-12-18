@@ -1,9 +1,9 @@
 use super::NativeCall;
-use agent_harness_host::{CancellationToken, Operation, Options, SharedAcp};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use serde_json::Value;
 use std::sync::Arc;
+use turnforge_host::{CancellationToken, Operation, Options, SharedAcp};
 
 #[napi]
 pub struct NativeShared {
@@ -44,7 +44,7 @@ impl NativeShared {
 }
 
 pub struct SharedTask {
-    live: Option<agent_harness_host::Interaction>,
+    live: Option<turnforge_host::Interaction>,
     work: Option<(Arc<SharedAcp>, Operation)>,
     token: CancellationToken,
 }

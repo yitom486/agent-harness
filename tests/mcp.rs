@@ -1,10 +1,10 @@
 #![cfg(feature = "mcp-interop")]
-use agent_harness::{
+use rmcp::{ServiceExt, model::CallToolRequestParams};
+use serde_json::{Value, json};
+use turnforge::{
     Channel, Harness, Key, Start,
     memory::{GET, SEARCH, SERVER},
 };
-use rmcp::{ServiceExt, model::CallToolRequestParams};
-use serde_json::{Value, json};
 
 fn call(name: &'static str, args: Value) -> CallToolRequestParams {
     CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone())
@@ -41,15 +41,14 @@ async fn check_permissions(stdio: bool) {
     let (client, service) = if stdio {
         #[cfg(feature = "stdio-interop")]
         {
-            let mut child =
-                tokio::process::Command::new(env!("CARGO_BIN_EXE_agent-harness-memory"))
-                    .arg(&file)
-                    .args(["org", "alice", "main", "default"])
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .kill_on_drop(true)
-                    .spawn()
-                    .unwrap();
+            let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_turnforge-memory"))
+                .arg(&file)
+                .args(["org", "alice", "main", "default"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
             let pipes = (child.stdout.take().unwrap(), child.stdin.take().unwrap());
             let client = ().serve(pipes).await.unwrap();
             let service = tokio::spawn(async move {
@@ -61,7 +60,7 @@ async fn check_permissions(stdio: bool) {
         unreachable!()
     } else {
         let (server_pipe, client_pipe) = tokio::io::duplex(16384);
-        let server = agent_harness::mcp::MemoryServer::open(&file, main.clone()).unwrap();
+        let server = turnforge::mcp::MemoryServer::open(&file, main.clone()).unwrap();
         let service = tokio::spawn(async move {
             server
                 .serve(server_pipe)
@@ -141,7 +140,7 @@ async fn check_permissions(stdio: bool) {
 
 #[test]
 fn server_cannot_create_or_migrate_a_database() {
-    use agent_harness::mcp::MemoryServer;
+    use turnforge::mcp::MemoryServer;
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("previous.sqlite");
     let key = Key::new("org", "user", Channel::Main, "main");
@@ -176,7 +175,7 @@ async fn memory_editor_has_live_grants_but_never_edits_other_sources() {
 }
 
 async fn exercise_editor() {
-    use agent_harness::{
+    use turnforge::{
         mcp::MemoryServer,
         memory::{FORGET, UPDATE, WRITE},
     };

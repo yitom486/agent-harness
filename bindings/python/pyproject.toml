@@ -3,11 +3,15 @@ requires = ["maturin>=1.9,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "agent-harness"
-version = "0.1.2"
-description = "Native Python access to the Rust agent-harness"
+name = "turnforge"
+version = "0.1.3"
+description = "TurnForge native bindings for Python"
+readme = "README.md"
 requires-python = ">=3.10"
+
+[project.urls]
+Repository = "https://github.com/yitom486/turnforge"
 
 [tool.maturin]
 python-source = "python"
-module-name = "agent_harness._native"
+module-name = "turnforge._native"

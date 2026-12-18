@@ -1,6 +1,6 @@
 #![cfg(feature = "sqlite")]
-use agent_harness::{Channel, Error, Harness, Key, State, StepAction, Task};
 use tempfile::tempdir;
+use turnforge::{Channel, Error, Harness, Key, State, StepAction, Task};
 
 fn key() -> Key {
     Key::new("team", "owner", Channel::Topic, "batch")
@@ -12,7 +12,7 @@ fn task(id: &str, needs: &[&str]) -> Task {
         depends_on: needs.iter().map(|s| s.to_string()).collect(),
     }
 }
-fn finish(db: &mut Harness, ticket: &agent_harness::Ticket) {
+fn finish(db: &mut Harness, ticket: &turnforge::Ticket) {
     db.update_step(&key(), "r", ticket, StepAction::Dispatch)
         .unwrap();
     db.update_step(
@@ -216,9 +216,9 @@ fn independent_connections_share_a_limit_and_abandon_fences_unsent_work() {
 
 #[test]
 fn concurrent_callbacks_checkpoint_siblings_and_reconcile_only_with_evidence() {
-    use agent_harness::Evidence;
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
+    use turnforge::Evidence;
     let k = key();
     let mut db = Harness::open(":memory:").unwrap();
     db.start_graph(
@@ -335,7 +335,7 @@ fn upgrade_keeps_v4_active_ticket_and_sequential_order() {
 
 #[test]
 fn nested_expansion_reconciles_without_rerunning_the_planner() {
-    use agent_harness::Evidence;
+    use turnforge::Evidence;
     let mut db = Harness::open(":memory:").unwrap();
     let k = key();
     db.start_graph(&k, "r", &[task("plan", &[]), task("join", &["plan"])], 2)

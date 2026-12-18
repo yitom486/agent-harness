@@ -1,10 +1,10 @@
 //! Exercise dispatch without SQLite, ACP, Node, or an external model.
-use agent_harness::{
+use std::cell::RefCell;
+use std::rc::Rc;
+use turnforge::{
     Channel, Claim, Error, Harness, Key, Result, Start, Ticket,
     ports::{ExecutionStore, Runtime, RuntimeError, Session},
 };
-use std::cell::RefCell;
-use std::rc::Rc;
 
 type Log = Rc<RefCell<Vec<&'static str>>>;
 
@@ -16,7 +16,7 @@ impl ExecutionStore for Store {
         _: &str,
         request: &str,
         _: &str,
-        _: &[agent_harness::Image],
+        _: &[turnforge::Image],
     ) -> Result<Start> {
         self.0.borrow_mut().push("reserve");
         if request == "cached" {
@@ -183,7 +183,7 @@ fn invalid_requests_do_not_reach_adapters() {
 #[cfg(feature = "sqlite")]
 #[test]
 fn reopening_blocks_ambiguous_sends_until_reconciliation() {
-    use agent_harness::State;
+    use turnforge::State;
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("ledger.db");
     let key = Key::new("app", "p", Channel::Topic, "reading");

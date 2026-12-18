@@ -1,6 +1,21 @@
-# agent-harness
+# TurnForge
 
-独立 Rust 库。它为应用保存逻辑会话、原生会话 ID 和每次请求的处理结果。默认使用 SQLite 存储，Rust 调度器通过 petgraph 检查任务依赖。启用 `acp` 后，可以通过 AgentPools 的 ACP 适配器发送文本和图片，接收实时事件并由宿主处理权限审批。
+TurnForge 是一个用 Rust 编写的智能体运行框架。它保存会话与工作流进度，支持中断恢复、工具审批和按权限共享记忆。应用可以通过 `Runtime` 和 `Session` 接入自己的智能体，也可以启用 `acp`，通过 AgentPools 的 ACP 适配器发送图文请求和接收实时事件。
+
+## 使用 TurnForge
+
+Rust 项目可以在 `Cargo.toml` 中固定 Git 版本。仅使用本地会话和工作流时，可以省略 `acp` 功能。
+
+```toml
+[dependencies]
+turnforge = { git = "https://github.com/yitom486/turnforge.git", tag = "v0.1.3", features = ["acp"] }
+```
+
+[Node.js / Bun](bindings/node/README.md) 和 [Python](bindings/python/README.md) 通过原生模块使用同一套 Rust 实现。可从 [GitHub Releases](https://github.com/yitom486/turnforge/releases) 下载与平台匹配的安装包。
+
+### 从 0.1.2 升级
+
+0.1.3 起，Rust、Node.js / Bun 和 Python 都用 `turnforge` 导入，入口类保留 `Harness`。MCP 程序和内置服务名变更为 `turnforge-memory`，Chord 本地服务名变更为 `turnforge.conversation`。升级前备份数据库并同时更新宿主与工具的启动配置。宿主首次打开旧库时迁移内置记忆工具的授权，原有会话范围不变。
 
 ## 核心与适配器
 
@@ -20,14 +35,14 @@
 宿主认证用户后提供工作区、用户 ID、通道和稳定的会话名。四项共同决定逻辑会话。题目编号可以进入每次提问的内容，按专题连续追问时不要把它放进会话名。
 
 ```rust
-use agent_harness::{Channel, Harness, Key};
+use turnforge::{Channel, Harness, Key};
 
 let db = Harness::open(":memory:")?;
 let reading = Key::new("school", "alice", Channel::Topic, "en/reading");
 let main = Key::new("school", "alice", Channel::Main, "default");
 assert!(db.history(&reading)?.is_empty());
 assert!(db.history(&main)?.is_empty());
-# Ok::<(), agent_harness::Error>(())
+# Ok::<(), turnforge::Error>(())
 ```
 
 `history` 只返回该会话的完整问答，`list` 只列出指定用户和通道内有完整问答的会话。主聊天不会自动获得专题历史。跨会话检索、长期学习记忆、工具授权和资料归属由应用决定。数据库含明文消息和内部票据，宿主应使用私有目录并限制访问。不要向终端用户、模型或远程客户端开放数据库、票据或运行配置。
@@ -69,7 +84,7 @@ Rust 用户通过 `acp::Prompt { text, images }` 发送文本和有序的图片�
 使用 `enqueue` 保存任务。应用重启后按工作区、用户和通道调用 `unfinished`，可以找回从未产生过完整回答的会话。每次调用 `claim_next` 按入队顺序领取一个任务，随后按上面的发送流程调用 `bind` 和 `complete`。每次领取都会换发票据，已释放的旧票据无法发送或写回结果。
 
 ```rust
-use agent_harness::{Channel, Harness, Key, State};
+use turnforge::{Channel, Harness, Key, State};
 
 let mut db = Harness::open(":memory:")?;
 let key = Key::new("team", "owner", Channel::Topic, "review");
@@ -80,7 +95,7 @@ assert_eq!(claim.request, "r1");
 db.cancel_open(&claim.ticket)?; // 模拟引擎在发送前启动失败
 assert_eq!(db.status(&key, "r1")?, Some(State::Queued));
 assert_eq!(db.claim_next(&key, "local")?.unwrap().request, "r1");
-# Ok::<(), agent_harness::Error>(())
+# Ok::<(), turnforge::Error>(())
 ```
 
 启用 ACP 后用 `enqueue_acp` 入队，宿主每次调用 `run_next_acp` 最多执行一个任务。配置和密钥由宿主在执行时提供，数据库只持久化配置标识。入队时与执行时应保证标识对应同一个可信配置。宿主负责唤醒工作线程、限制并发和重试频率。各任务独立，存在前置依赖时，宿主应先核对前一项结果再提交下一项。
@@ -95,14 +110,14 @@ assert_eq!(db.claim_next(&key, "local")?.unwrap().request, "r1");
 
 执行中使用专属的 `CancellationToken` 请求停止。领取前令牌已取消时，队列保持原样。领取后，只有确认未发送或原请求明确返回取消且连接成功关闭，适配器才记录取消。仅收到取消指令的回执、等待取消超时或结果不确定时，需核对 `pending`。其他后端自行确认已停止并完成资源清理后才能调用 `confirm_cancel`。取消不会撤销工具已经产生的副作用。
 
-数据库首次打开时在事务内迁移到版本 8。升级保留版本 1 至 7 的会话、原生 ID、旧票据、回复、已有记忆、顺序任务和任务图。旧记录只统计能确认的发送，无法追溯升级前的重试次数。旧版程序无法读取升级后的数据库。队列和会话共用一份请求记录。
+数据库首次打开时在事务内迁移到版本 9。升级保留版本 1 至 8 的会话、原生 ID、旧票据、回复、已有记忆、顺序任务和任务图。旧记录只统计能确认的发送，无法追溯升级前的重试次数。旧版程序无法读取升级后的数据库。队列和会话共用一份请求记录。
 
 ## 步骤级恢复
 
 工作流使用同一数据库中的独立记录。使用 `start_workflow` 时，宿主按逻辑会话和稳定的 `run` 标识提交有序计划。步骤 ID 在计划内唯一，输入应包含足以区分版本的内容或不可变引用。重启后可以再次提交相同计划，修改顺序、增删步骤或变更输入需要新的 `run`。工作流不会自动写进聊天历史。显式调用 `ask` 仍按原规则记录对话。
 
 ```rust
-use agent_harness::{Channel, Harness, Key, Step};
+use turnforge::{Channel, Harness, Key, Step};
 # let dir = tempfile::tempdir().unwrap();
 # let path = dir.path().join("jobs.sqlite");
 let key = Key::new("team", "owner", Channel::Topic, "documents");
@@ -119,7 +134,7 @@ let mut db = Harness::open(&path)?;
 let next = db.run_step(&key, "normalize-v1", |_, step, _| Ok(step.input.to_uppercase()))?;
 assert_eq!(next.unwrap().id, "b");
 assert!(db.claim_step(&key, "normalize-v1")?.is_none());
-# Ok::<(), agent_harness::Error>(())
+# Ok::<(), turnforge::Error>(())
 ```
 
 `run_step` 每次最多执行一步。宿主负责安排下一次调用、执行超时与停止。回调在事务外运行，第三个参数 `effect_id` 是该步骤的稳定幂等键。传给支持幂等的外部服务，或用作 ACP 的请求 ID。票据只用于本次领取，禁止交给模型或外部服务。大文件建议持久保存后仅记录不可变引用，输入与输出会写入 SQLite。
@@ -141,7 +156,7 @@ assert!(db.claim_step(&key, "normalize-v1")?.is_none());
 用 `start_graph` 创建有向无环图。每个任务的 `depends_on` 列出同批次中必须先完成的任务。提交顺序可以与依赖顺序不同。Rust 在写入前拒绝循环、重复 ID、重复依赖和未知依赖。重启时可重提相同的初始任务和并发上限，已扩展的任务会保留。改变初始任务顺序、输入、依赖集合或上限需要新建 `run`。
 
 ```rust
-use agent_harness::{Channel, Harness, Key, Task};
+use turnforge::{Channel, Harness, Key, Task};
 let mut db = Harness::open(":memory:")?;
 let key = Key::new("team", "owner", Channel::Topic, "documents");
 let tasks = [
@@ -154,7 +169,7 @@ let finished = db.run_ready(&key, "batch", 4, |step, _effect_id| Ok(step.input.t
 assert_eq!(finished.len(), 2);
 let next = db.run_ready(&key, "batch", 4, |step, _| Ok(step.input.to_uppercase()))?;
 assert_eq!(next[0].id, "join");
-# Ok::<(), agent_harness::Error>(())
+# Ok::<(), turnforge::Error>(())
 ```
 
 `run_ready` 启动一批 Rust 线程，在返回前等待所有已启动的回调结束。示例允许本次调用使用 4 个线程，整个工作流同时最多有 2 项处于 `Opening` 或 `Sent`。该限制由共享同一数据库的进程共同遵守。一个回调报错时，成功分支仍会提交，调用返回错误，可用 `workflow` 读取结果。全部完成返回空列表。仍有活动任务但无可领取节点时返回 `Pending`。宿主选择执行策略并安排下一批调度。相同 ACP 会话仍按顺序运行，实际并发需要可独立工作的会话。
@@ -177,7 +192,7 @@ assert_eq!(next[0].id, "join");
 顺序任务使用 `start_workflow_with_policy`，任务图使用 `start_graph_with_policy`。策略随计划一起提交，重复提交时必须一致。没有策略的工作流继续使用既有调度规则。下面的数值仅用于示例。
 
 ```rust
-use agent_harness::{Allowance, Channel, Error, Harness, Key, Step, WorkflowPolicy};
+use turnforge::{Allowance, Channel, Error, Harness, Key, Step, WorkflowPolicy};
 let mut db = Harness::open(":memory:")?;
 let key = Key::new("team", "owner", Channel::Topic, "batch");
 let policy = WorkflowPolicy {
@@ -197,7 +212,7 @@ db.run_controlled(&key, "v1", 1, |step, _effect_id, attempt| {
 let usage = db.workflow_usage(&key, "v1")?;
 assert_eq!(usage.dispatches, 1);
 assert_eq!(usage.reserved_tokens, Some(2_000));
-# Ok::<(), agent_harness::Error>(())
+# Ok::<(), turnforge::Error>(())
 ```
 
 - **资源上限**覆盖动态扩展后的总步骤数、累计发送次数和单步尝试次数。Token 与费用额度可选，费用单位由宿主固定为同一种货币的百万分之一。额度按每次发送的声明上限保守扣减。上例最多允许 6 次发送。领取时锁住名额，未发送释放后可复用。发送确认、次数及预留在同一事务提交，重试也占用额度。实际用量和单次开销上限由宿主与模型服务核验，库不会推算账单或自动退还差额。
@@ -213,7 +228,7 @@ assert_eq!(usage.reserved_tokens, Some(2_000));
 宿主可用 `revise_memory(source, request, id, revision, text)` 纠错，成功返回新版本。更新依据须来自同一会话，且不能早于上次编辑依据。宿主确认或修改后，该笔记受宿主保护。`forget_revision(source, id, revision)` 按版本删除，`forget` 供可信宿主无条件删除本会话笔记。过期版本不会覆盖或删除新内容。删除只影响笔记和检索索引，保留原问答。
 
 ```rust
-use agent_harness::{Channel, Harness, Key, Start, memory::{SERVER, SEARCH}};
+use turnforge::{Channel, Harness, Key, Start, memory::{SERVER, SEARCH}};
 let mut db = Harness::open(":memory:")?;
 let main = Key::new("team", "owner", Channel::Main, "default");
 let topic = Key::new("team", "owner", Channel::Topic, "reading");
@@ -230,7 +245,7 @@ let revision = db.revise_memory(&topic, "r1", &id, 1, "Review inference and tone
 assert_eq!(revision, Some(2));
 assert!(!db.forget_revision(&topic, &id, 1)?);
 db.set_memory_access(&main, &topic, false)?;
-# Ok::<(), agent_harness::Error>(())
+# Ok::<(), turnforge::Error>(())
 ```
 
 工具权限默认关闭，按会话和精确的服务名、工具名授权。工具获得授权后可访问本会话的笔记。额外来源需要同一工作区、同一用户、一次直接授权，覆盖该来源现有和以后的笔记。权限不会传递。撤销只影响之后的读取，已返回的内容不能收回。跨会话授权只供读取。
@@ -247,15 +262,15 @@ db.set_memory_access(&main, &topic, false)?;
 
 ```sh
 cargo test --locked --features mcp-interop --test mcp
-cargo build --locked --features mcp-stdio --bin agent-harness-memory
-# agent-harness-memory DB WORKSPACE PRINCIPAL main|topic NAME [--write-from COMPLETED_REQUEST]
+cargo build --locked --features mcp-stdio --bin turnforge-memory
+# turnforge-memory DB WORKSPACE PRINCIPAL main|topic NAME [--write-from COMPLETED_REQUEST]
 ```
 
 宿主负责认证并固定可执行文件、数据库路径和身份参数，参数应使用非敏感标识。不要让不可信的智能体直接读数据库、改启动命令或任意执行本地程序。其他 MCP 服务与智能体自带工具有各自的授权路径。需要使用本库授权表时，负责分发调用的宿主必须在实际执行前检查 `tool_allowed`，单独设置授权记录不会拦截第三方工具。
 
 ## 遥测与跨语言绑定
 
-工作流通过 `agent_harness::workflow` 发出 `tracing` 事件。宿主应在启动并发任务之前初始化订阅器。范围涵盖创建、领取、发送、执行、完成、扩展、重试与核对。工作线程沿用调用方订阅器和父级 span，内部 ACP 调用也可关联。每个工作流有独立的随机 `trace_id`，跨重启保持稳定。库记录步骤位置、尝试序号、状态类别、耗时与退避时间，不记录输入、输出、票据、用户标识或错误原文。宿主回调自行输出的内容需自行脱敏。
+工作流通过 `turnforge::workflow` 发出 `tracing` 事件。宿主应在启动并发任务之前初始化订阅器。范围涵盖创建、领取、发送、执行、完成、扩展、重试与核对。工作线程沿用调用方订阅器和父级 span，内部 ACP 调用也可关联。每个工作流有独立的随机 `trace_id`，跨重启保持稳定。库记录步骤位置、尝试序号、状态类别、耗时与退避时间，不记录输入、输出、票据、用户标识或错误原文。宿主回调自行输出的内容需自行脱敏。
 
 `Harness::turn_counts` 按会话读取各请求状态的当前数量，无需查询原文。启用 ACP 后通过 Rust `tracing` 发出操作类型、共享模式、结果类别和耗时。缓存重放、空队列、执行完成和失败有不同标记。库不安装全局订阅器或导出器。计数是当前数据库快照，追踪是单次调用的观测记录，两者不能直接替代模型用量统计。
 
@@ -273,7 +288,7 @@ npm ci --prefix bindings/node --ignore-scripts --no-audit --no-fund
 npm run build --prefix bindings/node -- --release --strip
 npm run typecheck --prefix bindings/node
 npm test --prefix bindings/node
-bun test bindings/node/test/harness.test.cjs
+bun test ./bindings/node/test/harness.test.cjs
 npm run test:chord --prefix bindings/node
 npm run test:pi --prefix bindings/node
 ```

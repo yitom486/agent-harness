@@ -7,7 +7,7 @@ const { setTimeout: delay } = require('node:timers/promises')
 const { Harness } = require('..')
 
 function setup(t, capability = 'ptc', codeMode = 'on') {
-  const dir = mkdtempSync(join(tmpdir(), 'agent-harness-'))
+  const dir = mkdtempSync(join(tmpdir(), 'turnforge-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const fixtures = resolve(__dirname, '../../../tests/fixtures')
   const engine = {
@@ -54,7 +54,7 @@ test('persisted queue and live memory permissions across handles', async (t) => 
   await db.run({
     op: 'setToolAccess',
     key: main,
-    server: 'agent-harness-memory',
+    server: 'turnforge-memory',
     tool: 'memory_search',
     allow: true,
   })

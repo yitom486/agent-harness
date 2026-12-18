@@ -1,5 +1,5 @@
 #![cfg(feature = "sqlite")]
-use agent_harness::{Channel, Harness, Key, Start};
+use turnforge::{Channel, Harness, Key, Start};
 
 #[test]
 fn counts_follow_committed_state_without_crossing_scopes() {
@@ -34,7 +34,7 @@ fn counts_follow_committed_state_without_crossing_scopes() {
 #[cfg(feature = "acp")]
 #[test]
 fn traces_categorize_failures_and_exclude_sensitive_fields() {
-    use agent_harness::acp::{AcpEngineConfig, CancellationToken};
+    use turnforge::acp::{AcpEngineConfig, CancellationToken};
     let output = tempfile::NamedTempFile::new().unwrap();
     let file = output.reopen().unwrap();
     let subscriber = tracing_subscriber::fmt()

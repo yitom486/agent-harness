@@ -10,7 +10,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from agent_harness import Harness
+from turnforge import Harness
 
 SCOPE = {"workspace": "stress", "principal": "test", "channel": "topic"}
 JOB = {"key": dict(SCOPE, name="資料"), "run": "stress:1"}

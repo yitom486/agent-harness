@@ -1,5 +1,5 @@
 {
-  "name": "agent-harness-interop-tests",
+  "name": "turnforge-interop-tests",
   "private": true,
   "devDependencies": {
     "@yitom/acp-client": "0.4.9"

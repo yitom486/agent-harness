@@ -18,7 +18,7 @@ fn workflow_id(db: &Connection, key: &Key, run: &str) -> Result<i64> {
     db.query_row(sql, scope(key, run), |row| {
         let span = tracing::Span::current();
         if span.metadata().is_some_and(|m| {
-            m.name() == "workflow.operation" && m.target() == "agent_harness::workflow"
+            m.name() == "workflow.operation" && m.target() == "turnforge::workflow"
         }) {
             span.record("trace_id", row.get::<_, String>(1)?);
         }

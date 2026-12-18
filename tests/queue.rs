@@ -1,6 +1,6 @@
 #![cfg(feature = "sqlite")]
-use agent_harness::{Channel, Error, Harness, Key, State};
 use tempfile::tempdir;
+use turnforge::{Channel, Error, Harness, Key, State};
 
 fn key() -> Key {
     Key::new("org", "user", Channel::Topic, "docs")
@@ -181,11 +181,11 @@ fn migration_preserves_outputs_and_in_flight_requests() {
 
 #[test]
 fn abrupt_worker_exit_before_and_after_dispatch() {
-    const CHILD_DB: &str = "AGENT_HARNESS_CRASH_TEST_DB";
+    const CHILD_DB: &str = "TURNFORGE_CRASH_TEST_DB";
     if let Some(path) = std::env::var_os(CHILD_DB) {
         let mut db = Harness::open(path).unwrap();
         let claim = db.claim_next(&key(), "rt").unwrap().unwrap();
-        if std::env::var("AGENT_HARNESS_CRASH_STAGE").unwrap() == "sent" {
+        if std::env::var("TURNFORGE_CRASH_STAGE").unwrap() == "sent" {
             db.bind(&claim.ticket, "native").unwrap();
         }
         // Deliberately bypass Rust destructors in the isolated child process.
@@ -197,7 +197,7 @@ fn abrupt_worker_exit_before_and_after_dispatch() {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "abrupt_worker_exit_before_and_after_dispatch"])
             .env(CHILD_DB, &path)
-            .env("AGENT_HARNESS_CRASH_STAGE", stage)
+            .env("TURNFORGE_CRASH_STAGE", stage)
             .output()
             .unwrap();
         assert_eq!(result.status.code(), Some(42), "{result:?}");

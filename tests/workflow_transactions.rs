@@ -1,9 +1,9 @@
 //! Inject failures into a temporary database. No model calls or external services.
 #![cfg(feature = "sqlite")]
 
-use agent_harness::{Channel, Error, Harness, Key, State, Step, StepAction};
 use rusqlite::Connection;
 use tempfile::tempdir;
+use turnforge::{Channel, Error, Harness, Key, State, Step, StepAction};
 
 fn key() -> Key {
     Key::new("team", "owner", Channel::Topic, "batch")
@@ -42,7 +42,7 @@ fn fail_commit(conn: &Connection, phase: &str) {
         .unwrap();
 }
 
-fn assert_commit_rejected(result: agent_harness::Result<Option<agent_harness::StepResult>>) {
+fn assert_commit_rejected(result: turnforge::Result<Option<turnforge::StepResult>>) {
     let Err(Error::Storage(rusqlite::Error::SqliteFailure(err, _))) = result else {
         panic!("expected a deferred constraint failure, got {result:?}")
     };

@@ -17,7 +17,7 @@ const note = obj({
 })
 
 /** A single trusted local host binds the reader. Callers cannot select an identity. */
-export const Conversation = local('agent-harness.conversation', {
+export const Conversation = local('turnforge.conversation', {
   version: 1,
   params: {},
   members: {

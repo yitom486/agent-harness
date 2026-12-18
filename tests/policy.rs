@@ -1,7 +1,5 @@
 #![cfg(feature = "sqlite")]
-use agent_harness::{
-    Allowance, Channel, Error, Harness, Key, Step, StepAction, Task, WorkflowPolicy,
-};
+use turnforge::{Allowance, Channel, Error, Harness, Key, Step, StepAction, Task, WorkflowPolicy};
 
 fn key() -> Key {
     Key::new(
@@ -260,7 +258,7 @@ fn late_success_is_saved_and_never_redelivered() {
     assert!(db.claim_step(&k, "r").unwrap().is_none());
     assert_eq!(
         db.workflow(&k, "r").unwrap()[0].state,
-        agent_harness::State::Done {
+        turnforge::State::Done {
             output: "receipt".into()
         }
     );

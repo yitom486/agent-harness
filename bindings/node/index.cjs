@@ -1,5 +1,5 @@
 'use strict'
-const { NativeCall, NativeShared } = require('./agent-harness.node')
+const { NativeCall, NativeShared } = require('./turnforge.node')
 
 function createCall(hooks) {
   if (!hooks) return NativeCall.create()

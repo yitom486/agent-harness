@@ -6,7 +6,7 @@ pub(crate) fn observe<T>(
     execute: impl FnOnce() -> std::result::Result<(T, &'static str), crate::acp::AcpError>,
 ) -> std::result::Result<T, crate::acp::AcpError> {
     use crate::acp::AcpError;
-    let span = tracing::info_span!(target: "agent_harness::acp", "acp.turn", operation, shared);
+    let span = tracing::info_span!(target: "turnforge::acp", "acp.turn", operation, shared);
     let _entered = span.enter();
     let started = std::time::Instant::now();
     let result = execute();
@@ -19,7 +19,7 @@ pub(crate) fn observe<T>(
         Err(AcpError::Incomplete(_)) => "incomplete",
         Err(AcpError::SingleSession) => "unsupported",
     };
-    tracing::info!(target: "agent_harness::acp",
+    tracing::info!(target: "turnforge::acp",
         operation, shared, outcome,
         elapsed_ms = started.elapsed().as_millis() as u64
     );
@@ -30,7 +30,7 @@ use crate::{Error, Result, StepClaim};
 use std::time::Instant;
 
 pub(crate) fn operation<T>(op: &'static str, execute: impl FnOnce() -> Result<T>) -> Result<T> {
-    let span = tracing::info_span!(target: "agent_harness::workflow", "workflow.operation",
+    let span = tracing::info_span!(target: "turnforge::workflow", "workflow.operation",
         op, trace_id = tracing::field::Empty, retry_ms = tracing::field::Empty
     );
     let _guard = span.enter();
@@ -48,14 +48,14 @@ pub(crate) fn operation<T>(op: &'static str, execute: impl FnOnce() -> Result<T>
         Err(Error::Abandoned) => "abandoned",
         Err(_) => "error",
     };
-    tracing::info!(target: "agent_harness::workflow",
+    tracing::info!(target: "turnforge::workflow",
         op, outcome, elapsed_ms = started.elapsed().as_millis() as u64
     );
     result
 }
 
 pub(crate) fn attempt(claim: &StepClaim) -> tracing::Span {
-    tracing::info_span!(target: "agent_harness::workflow", "workflow.attempt",
+    tracing::info_span!(target: "turnforge::workflow", "workflow.attempt",
         trace_id = %claim.trace_id, position = claim.position, attempt = claim.attempt
     )
 }

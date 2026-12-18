@@ -1,6 +1,6 @@
 #![cfg(feature = "sqlite")]
-use agent_harness::{Channel, Error, Harness, Key, State, Step, StepAction};
 use tempfile::tempdir;
+use turnforge::{Channel, Error, Harness, Key, State, Step, StepAction};
 
 fn key() -> Key {
     Key::new("org", "user", Channel::Topic, "docs")
@@ -296,7 +296,7 @@ fn abrupt_exit_after_external_effect_requires_reconciliation() {
 
 #[test]
 fn upgrading_v3_preserves_memory_and_active_turns() {
-    use agent_harness::memory::{GET, SERVER};
+    use turnforge::memory::{GET, SERVER};
     let dir = tempdir().unwrap();
     let path = dir.path().join("db");
     let old = rusqlite::Connection::open(&path).unwrap();

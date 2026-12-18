@@ -55,7 +55,7 @@ test(
     const tool = {
       op: 'setToolAccess',
       key: main,
-      server: 'agent-harness-memory',
+      server: 'turnforge-memory',
       tool: 'memory_search',
       allow: true,
     }

@@ -51,7 +51,7 @@ pub(super) fn execute(
             result
         });
         if timed_out {
-            tracing::warn!(target:"agent_harness::workflow",outcome="timeout",timeout_ms=policy.timeout_ms);
+            tracing::warn!(target:"turnforge::workflow",outcome="timeout",timeout_ms=policy.timeout_ms);
         }
         result
     });

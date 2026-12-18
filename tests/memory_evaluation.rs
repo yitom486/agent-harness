@@ -1,12 +1,12 @@
 #![cfg(feature = "sqlite")]
 
-use agent_harness::{
-    Channel, Error, Harness, Key, Start,
-    memory::{Author, SEARCH, SERVER},
-};
 use rusqlite::Connection;
 use std::collections::BTreeSet;
 use std::time::Instant;
+use turnforge::{
+    Channel, Error, Harness, Key, Start,
+    memory::{Author, SEARCH, SERVER},
+};
 
 fn seed(db: &mut Harness, key: &Key, name: &str, notes: &[&str]) {
     let Start::Ready { ticket, .. } = db.begin(key, "local", "one", "private transcript").unwrap()
@@ -147,10 +147,22 @@ fn v6_upgrade_rebuilds_index_and_preserves_source() {
     old.execute_batch("INSERT INTO sessions VALUES(1,'w','a','main','home','r','thread');
         INSERT INTO turns(seq,session,request,input,phase,output) VALUES(1,1,'q','input','done','output');
         INSERT INTO memories(id,turn,body) VALUES('original',1,'日本語旧版');
-        INSERT INTO tool_access VALUES('w','a','main','home','agent-harness-memory','memory_search');").unwrap();
+        INSERT INTO tool_access VALUES
+            ('w','a','main','home','agent-harness-memory','memory_search'),
+            ('w','a','main','home','agent-harness-memory','custom_tool'),
+            ('w','b','main','home','agent-harness-memory','memory_get'),
+            ('w','b','main','home','turnforge-memory','memory_get');").unwrap();
     drop(old);
     let mut db = Harness::open(&path).unwrap();
     let key = Key::new("w", "a", Channel::Main, "home");
+    let previous = "agent-harness-memory";
+    let other = Key::new("w", "b", Channel::Main, "home");
+    assert!(db.tool_allowed(&other, SERVER, "memory_get").unwrap());
+    assert!(!db.tool_allowed(&other, previous, "memory_get").unwrap());
+    assert!(!db.tool_allowed(&key, SERVER, "memory_get").unwrap());
+    assert!(!db.tool_allowed(&key, previous, SEARCH).unwrap());
+    assert!(db.tool_allowed(&key, previous, "custom_tool").unwrap());
+    assert!(!db.tool_allowed(&key, SERVER, "custom_tool").unwrap());
     let note = db.search_memory(&key, "日本語", 1).unwrap().pop().unwrap();
     assert_eq!(note.id, "original");
     assert_eq!(note.author, Author::Host);
