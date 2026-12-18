@@ -1,3 +1,4 @@
+#![cfg(feature = "sqlite")]
 use agent_harness::{
     Channel, Error, Harness, Key, Start,
     memory::{GET, SEARCH, SERVER},

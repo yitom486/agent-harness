@@ -2,6 +2,19 @@
 
 独立 Rust 库。它为应用保存逻辑会话、原生会话 ID 和每次请求的处理结果。默认只使用 SQLite。启用 `acp` 后，可以通过 AgentPools 的 ACP 适配器发起同步文本请求。
 
+## 核心与适配器
+
+默认使用 `Harness::open(path)` 打开 SQLite。需要替换存储时，使用 `Harness::with_store(store)`。直接调用 `ask` 和从队列执行 `run_next` 共用发送、关闭和结果确认流程。每次调用由宿主提供运行时。
+
+| 模块 | 职责 |
+| --- | --- |
+| `domain` | 会话标识、请求状态、票据和重放规则 |
+| `application` | 校验输入、限制跨用户授权、协调执行和恢复 |
+| `ports` | 用 `ExecutionStore`、`ConversationStore`、`MemoryStore` 约定存储行为，用 `Runtime` 和 `Session` 约定运行时行为 |
+| `adapters` | SQLite 事务和迁移、ACP 会话、只读 MCP 服务 |
+
+仅接入执行流程的存储只需实现 `ExecutionStore`。替代实现必须原子地领取请求、校验票据和绑定原生会话，保证同一会话最多有一条正在打开或已获准发送的请求。运行时只有在确认请求未发送或执行已停止时才能报告取消。默认的 SQLite 实现可通过关闭默认功能移除，内置 ACP 和 MCP 功能会启用 SQLite。
+
 ## 会话边界
 
 宿主认证用户后提供工作区、用户 ID、通道和稳定的会话名。四项共同决定逻辑会话。题目编号可以进入每次提问的内容，按专题连续追问时不要把它放进会话名。
@@ -39,6 +52,8 @@ assert!(db.history(&main)?.is_empty());
 仅对已验证支持并发打开、独立取消、关闭和恢复多个会话的智能体启用共享。当前 `pi-native` 同时只能激活一个会话，创建共享句柄时会明确报错。使用 `Harness::ask_acp` 或 `Harness::run_next_acp` 继续隔离执行。Code Mode 的支持与多会话支持分别判断。
 
 ## 持久任务队列
+
+Durable 的恢复单位是一次请求。宿主重启后可以继续领取排队的任务，已完成的请求可以按原 ID 重放结果。若发送后断线，必须先核对原执行结果，再决定补录回复、确认取消或放弃。库没有集成 `pi-durable`，也不记录一次模型交互内部各个工具调用的检查点。涉及外部写入的工具仍需自行处理幂等性。
 
 使用 `enqueue` 保存任务。应用重启后按工作区、用户和通道调用 `unfinished`，可以找回从未产生过完整回答的会话。每次调用 `claim_next` 按入队顺序领取一个任务，随后按上面的发送流程调用 `bind` 和 `complete`。每次领取都会换发票据，已释放的旧票据无法发送或写回结果。
 
@@ -133,7 +148,13 @@ npm run test:pi --prefix bindings/node
 
 ## 本地验证
 
-仅测试 Rust 内核需要 Rust 2024 工具链和能编译 SQLite 的 C 编译器。
+使用 Rust 2024 工具链独立验证核心流程，测试替代实现不需要 SQLite、ACP 或模型服务。
+
+```sh
+cargo test --locked --no-default-features --test ports
+```
+
+默认配置另外需要能编译 SQLite 的 C 编译器。
 
 ```sh
 cargo test --locked

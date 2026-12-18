@@ -1,5 +1,5 @@
 //! Read-only MCP service. The trusted host binds a single identity at startup.
-use crate::{APPLICATION_ID, Error, Harness, Key, SCHEMA_VERSION, memory::SERVER, validate};
+use crate::{Error, Harness, Key, SqliteStore, memory::SERVER, validate};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters},
@@ -10,10 +10,9 @@ use rmcp::{
     service::RequestContext,
     tool, tool_router,
 };
-use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::json;
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc};
 use tokio::sync::Mutex;
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -46,16 +45,10 @@ fn failure() -> ErrorData {
 impl MemoryServer {
     /// Require an existing database. Only the trusted application may migrate it.
     pub fn open(path: impl AsRef<Path>, reader: Key) -> crate::Result<Self> {
-        validate(&reader.params())?;
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        db.busy_timeout(Duration::from_secs(5))?;
-        let id: i32 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
-        let version: i32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if (id, version) != (APPLICATION_ID, SCHEMA_VERSION) {
-            return Err(Error::DatabaseFormat);
-        }
+        validate(&reader.parts())?;
+        let db = Harness::with_store(SqliteStore::open_readonly(path)?);
         Ok(Self {
-            db: Arc::new(Mutex::new(Harness(db))),
+            db: Arc::new(Mutex::new(db)),
             reader,
             tools: Self::tool_router(),
         })

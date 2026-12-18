@@ -1,39 +1,4 @@
 //! No global subscriber or exporter. Hosts decide how to collect events.
-use crate::{Harness, Key, Result, validate};
-use serde::Serialize;
-
-/// Current ledger inventory. Retries and replays do not inflate the figures.
-#[derive(Debug, Default, PartialEq, Eq, Serialize)]
-pub struct TurnCounts {
-    pub queued: i64,
-    pub opening: i64,
-    pub sent: i64,
-    pub done: i64,
-    pub abandoned: i64,
-    pub cancelled: i64,
-}
-impl Harness {
-    pub fn turn_counts(&self, key: &Key) -> Result<TurnCounts> {
-        validate(&key.params())?;
-        Ok(self.0.query_row(
-            "SELECT count(*) FILTER (WHERE phase='queued'), count(*) FILTER (WHERE phase='opening'),
-                    count(*) FILTER (WHERE phase='sent'), count(*) FILTER (WHERE phase='done'),
-                    count(*) FILTER (WHERE phase='abandoned'), count(*) FILTER (WHERE phase='cancelled')
-             FROM turns t JOIN sessions s ON s.id=t.session
-             WHERE s.workspace=? AND s.principal=? AND s.channel=? AND s.name=?",
-            key.params(),
-            |r| Ok(TurnCounts {
-                queued: r.get(0)?,
-                opening: r.get(1)?,
-                sent: r.get(2)?,
-                done: r.get(3)?,
-                abandoned: r.get(4)?,
-                cancelled: r.get(5)?,
-            }),
-        )?)
-    }
-}
-
 #[cfg(feature = "acp")]
 pub(crate) fn observe<T>(
     operation: &'static str,

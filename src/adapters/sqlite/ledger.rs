@@ -1,0 +1,317 @@
+use super::{SqliteStore, changed, transaction};
+use crate::{
+    Channel, Claim, Error, Key, Pending, Result, Start, State, Ticket, Turn, TurnCounts,
+    Unfinished,
+    ports::{ConversationStore, ExecutionStore},
+};
+use rusqlite::{Connection, OptionalExtension, params};
+
+fn decode_state(phase: &str, output: Option<String>) -> Result<State> {
+    match (phase, output) {
+        ("queued", None) => Ok(State::Queued),
+        ("opening", None) => Ok(State::Opening),
+        ("sent", None) => Ok(State::Sent),
+        ("done", Some(output)) => Ok(State::Done { output }),
+        ("abandoned", None) => Ok(State::Abandoned),
+        ("cancelled", None) => Ok(State::Cancelled),
+        _ => Err(Error::DatabaseFormat),
+    }
+}
+
+fn session(db: &Connection, key: &Key, runtime: &str) -> Result<Option<(i64, Option<String>)>> {
+    let row: Option<(i64, String, Option<String>)> = db.query_row(
+        "SELECT id,runtime,thread FROM sessions WHERE workspace=? AND principal=? AND channel=? AND name=?",
+        key.parts(),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional()?;
+    match row {
+        Some((id, owner, resume)) if owner == runtime => Ok(Some((id, resume))),
+        Some(_) => Err(Error::RuntimeMismatch),
+        None => Ok(None),
+    }
+}
+
+fn ensure_session(db: &Connection, key: &Key, runtime: &str) -> Result<(i64, Option<String>)> {
+    if let Some(existing) = session(db, key, runtime)? {
+        return Ok(existing);
+    }
+    let id = db.query_row(
+        "INSERT INTO sessions(workspace,principal,channel,name,runtime)
+         VALUES (?,?,?,?,?) RETURNING id",
+        params![
+            key.workspace,
+            key.principal,
+            key.channel.name(),
+            key.name,
+            runtime
+        ],
+        |r| r.get(0),
+    )?;
+    Ok((id, None))
+}
+
+fn prior(db: &Connection, id: i64, request: &str, input: &str) -> Result<Option<State>> {
+    let row: Option<(String, String, Option<String>)> = db
+        .query_row(
+            "SELECT input,phase,output FROM turns WHERE session=? AND request=?",
+            params![id, request],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    match row {
+        Some((original, phase, output)) if original == input => {
+            Ok(Some(decode_state(&phase, output)?))
+        }
+        Some(_) => Err(Error::Conflict),
+        None => Ok(None),
+    }
+}
+
+impl ExecutionStore for SqliteStore {
+    fn begin(&mut self, key: &Key, runtime: &str, request: &str, input: &str) -> Result<Start> {
+        let tx = transaction(&mut self.0)?;
+        let (id, resume) = ensure_session(&tx, key, runtime)?;
+        if let Some(state) = prior(&tx, id, request, input)? {
+            return state.replay();
+        }
+        if tx
+            .prepare(
+                "SELECT 1 FROM turns WHERE session=? AND phase IN ('queued','opening','sent')",
+            )?
+            .exists([id])?
+        {
+            return Err(Error::Pending);
+        }
+        let ticket = tx.query_row(
+            "INSERT INTO turns(session,request,input,phase) VALUES (?,?,?,'opening') RETURNING ticket",
+            params![id, request, input],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(Start::Ready {
+            ticket: Ticket(ticket),
+            resume,
+        })
+    }
+
+    fn claim_next(&mut self, key: &Key, runtime: &str) -> Result<Option<Claim>> {
+        let tx = transaction(&mut self.0)?;
+        let Some((id, resume)) = session(&tx, key, runtime)? else {
+            return Ok(None);
+        };
+        if tx
+            .prepare("SELECT 1 FROM turns WHERE session=? AND phase IN ('opening','sent')")?
+            .exists([id])?
+        {
+            return Err(Error::Pending);
+        }
+        let claim = tx.query_row(
+            "UPDATE turns SET phase='opening',ticket=lower(hex(randomblob(16)))
+             WHERE seq=(SELECT seq FROM turns WHERE session=? AND phase='queued' ORDER BY seq LIMIT 1)
+             RETURNING ticket,request,input",
+            [id],
+            |r| Ok(Claim {
+                ticket: Ticket(r.get(0)?),
+                request: r.get(1)?,
+                input: r.get(2)?,
+                resume,
+            }),
+        ).optional()?;
+        tx.commit()?;
+        Ok(claim)
+    }
+
+    fn bind(&mut self, ticket: &Ticket, thread: &str) -> Result<()> {
+        let tx = transaction(&mut self.0)?;
+        changed(tx.execute(
+            "UPDATE turns SET phase='sent' WHERE ticket=? AND phase='opening'",
+            [&ticket.0],
+        )?)?;
+        let n = tx.execute(
+            "UPDATE OR IGNORE sessions SET thread=?1
+             WHERE id=(SELECT session FROM turns WHERE ticket=?2)
+             AND (thread IS NULL OR thread=?1)",
+            params![thread, ticket.0],
+        )?;
+        if n != 1 {
+            return Err(Error::ThreadMismatch);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn complete(&mut self, ticket: &Ticket, output: &str) -> Result<()> {
+        changed(self.0.execute(
+            "UPDATE turns SET phase='done',output=? WHERE ticket=? AND phase='sent'",
+            params![output, ticket.0],
+        )?)
+    }
+
+    fn cancel_open(&mut self, ticket: &Ticket) -> Result<()> {
+        let tx = transaction(&mut self.0)?;
+        if tx.execute(
+            "UPDATE turns SET phase='queued' WHERE ticket=? AND phase='opening' AND durable=1",
+            [&ticket.0],
+        )? == 1
+        {
+            tx.commit()?;
+            return Ok(());
+        }
+        let id: i64 = tx
+            .query_row(
+                "DELETE FROM turns WHERE ticket=? AND phase='opening' RETURNING session",
+                [&ticket.0],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::Stale)?;
+        tx.execute(
+            "DELETE FROM sessions WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM turns WHERE session=?1)",
+            [id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn confirm_cancel(&mut self, ticket: &Ticket) -> Result<()> {
+        changed(self.0.execute(
+            "UPDATE turns SET phase='cancelled' WHERE ticket=? AND phase IN ('opening','sent')",
+            [&ticket.0],
+        )?)
+    }
+}
+
+impl ConversationStore for SqliteStore {
+    fn enqueue(&mut self, key: &Key, runtime: &str, request: &str, input: &str) -> Result<State> {
+        let tx = transaction(&mut self.0)?;
+        let (id, _) = ensure_session(&tx, key, runtime)?;
+        if let Some(state) = prior(&tx, id, request, input)? {
+            return Ok(state);
+        }
+        tx.execute(
+            "INSERT INTO turns(session,request,input,phase,durable) VALUES (?,?,?,'queued',1)",
+            params![id, request, input],
+        )?;
+        tx.commit()?;
+        Ok(State::Queued)
+    }
+
+    fn pending(&self, key: &Key) -> Result<Option<Pending>> {
+        Ok(self.0.query_row(
+            "SELECT request,ticket,phase='sent' FROM turns t JOIN sessions s ON s.id=t.session
+             WHERE workspace=? AND principal=? AND channel=? AND name=? AND phase IN ('opening','sent')",
+            key.parts(), |r| Ok(Pending {
+                request: r.get(0)?,
+                ticket: Ticket(r.get(1)?),
+                dispatched: r.get(2)?,
+            })).optional()?)
+    }
+
+    fn abandon(&mut self, ticket: &Ticket) -> Result<()> {
+        changed(self.0.execute(
+            "UPDATE turns SET phase='abandoned' WHERE ticket=? AND phase='sent'",
+            [&ticket.0],
+        )?)
+    }
+
+    fn cancel_queued(&mut self, key: &Key, request: &str) -> Result<()> {
+        changed(self.0.execute(
+            "UPDATE turns SET phase='cancelled' WHERE session=(
+              SELECT id FROM sessions WHERE workspace=? AND principal=? AND channel=? AND name=?
+             ) AND request=? AND phase='queued'",
+            params![
+                key.workspace,
+                key.principal,
+                key.channel.name(),
+                key.name,
+                request
+            ],
+        )?)
+    }
+
+    fn status(&self, key: &Key, request: &str) -> Result<Option<State>> {
+        let row: Option<(String, Option<String>)> = self
+            .0
+            .query_row(
+                "SELECT phase,output FROM turns t JOIN sessions s ON s.id=t.session
+             WHERE workspace=? AND principal=? AND channel=? AND name=? AND request=?",
+                params![
+                    key.workspace,
+                    key.principal,
+                    key.channel.name(),
+                    key.name,
+                    request
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(phase, output)| decode_state(&phase, output))
+            .transpose()
+    }
+
+    fn unfinished(
+        &self,
+        workspace: &str,
+        principal: &str,
+        channel: Channel,
+    ) -> Result<Vec<Unfinished>> {
+        let mut stmt = self.0.prepare(
+            "SELECT name,runtime,request,phase,durable FROM sessions s JOIN turns t ON s.id=t.session
+             WHERE workspace=? AND principal=? AND channel=? AND phase IN ('queued','opening','sent') ORDER BY seq")?;
+        let mut rows = stmt.query([workspace, principal, channel.name()])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            result.push(Unfinished {
+                name: row.get(0)?,
+                runtime: row.get(1)?,
+                request: row.get(2)?,
+                state: decode_state(&row.get::<_, String>(3)?, None)?,
+                durable: row.get(4)?,
+            });
+        }
+        Ok(result)
+    }
+
+    fn history(&self, key: &Key) -> Result<Vec<Turn>> {
+        let mut stmt = self.0.prepare(
+            "SELECT request,input,output FROM turns t JOIN sessions s ON s.id=t.session
+             WHERE workspace=? AND principal=? AND channel=? AND name=? AND phase='done' ORDER BY seq",
+        )?;
+        Ok(stmt
+            .query_map(key.parts(), |r| {
+                Ok(Turn {
+                    request: r.get(0)?,
+                    input: r.get(1)?,
+                    output: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn list(&self, workspace: &str, principal: &str, channel: Channel) -> Result<Vec<String>> {
+        let mut stmt = self.0.prepare("SELECT s.name FROM sessions s JOIN turns t ON s.id=t.session
+            WHERE workspace=? AND principal=? AND channel=? AND t.phase='done' GROUP BY s.id ORDER BY MAX(t.seq) DESC")?;
+        Ok(stmt
+            .query_map([workspace, principal, channel.name()], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn turn_counts(&self, key: &Key) -> Result<TurnCounts> {
+        Ok(self.0.query_row(
+            "SELECT count(*) FILTER (WHERE phase='queued'), count(*) FILTER (WHERE phase='opening'),
+                    count(*) FILTER (WHERE phase='sent'), count(*) FILTER (WHERE phase='done'),
+                    count(*) FILTER (WHERE phase='abandoned'), count(*) FILTER (WHERE phase='cancelled')
+             FROM turns t JOIN sessions s ON s.id=t.session
+             WHERE s.workspace=? AND s.principal=? AND s.channel=? AND s.name=?",
+            key.parts(),
+            |r| Ok(TurnCounts {
+                queued: r.get(0)?,
+                opening: r.get(1)?,
+                sent: r.get(2)?,
+                done: r.get(3)?,
+                abandoned: r.get(4)?,
+                cancelled: r.get(5)?,
+            }),
+        )?)
+    }
+}

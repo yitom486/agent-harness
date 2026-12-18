@@ -1,5 +1,9 @@
 //! Optional synchronous adapter. Each non-replayed request owns one engine session.
-use super::{Claim, Error, Harness, Key, Start, State, Turn, validate};
+use crate::{
+    Error, Harness, Key, State, Turn,
+    ports::{self, ConversationStore, ExecutionStore},
+    validate,
+};
 pub use agentpools::CancellationToken;
 use agentpools::{AgentBackend, AgentSession};
 pub use agentpools_acp_engine::AcpEngineConfig;
@@ -62,7 +66,85 @@ fn runtime(config: &AcpEngineConfig, profile: &str) -> Result<String, Error> {
     Ok(name)
 }
 
-impl Harness {
+struct AcpRuntime<'a> {
+    route: Route<'a>,
+    profile: String,
+    cancel: &'a CancellationToken,
+}
+
+struct AcpSession {
+    id: String,
+    session: Session,
+    cancel: CancellationToken,
+}
+
+impl ports::RuntimeError for AcpError {
+    fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+}
+
+fn engine_failure(error: AcpEngineError) -> AcpError {
+    match error {
+        AcpEngineError::Cancelled => AcpError::Cancelled,
+        other => other.into(),
+    }
+}
+
+impl ports::Runtime for AcpRuntime<'_> {
+    type Error = AcpError;
+    type Session = AcpSession;
+
+    fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    fn check_cancelled(&self) -> Result<(), AcpError> {
+        if self.cancel.is_cancelled() {
+            Err(AcpError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn open(&self, resume: Option<&str>) -> Result<AcpSession, AcpError> {
+        let (id, session) = self
+            .route
+            .open(resume.map(str::to_owned), self.cancel)
+            .map_err(engine_failure)?;
+        Ok(AcpSession {
+            id,
+            session,
+            cancel: self.cancel.clone(),
+        })
+    }
+}
+
+impl ports::Session for AcpSession {
+    type Error = AcpError;
+
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn run(&mut self, input: &str) -> Result<String, AcpError> {
+        let response = self
+            .session
+            .run(AcpEnginePrompt::text(input), &self.cancel)
+            .map_err(engine_failure)?;
+        if response.stop_reason != "end_turn" {
+            return Err(AcpError::Incomplete(response.stop_reason));
+        }
+        Ok(response.text)
+    }
+
+    fn close(mut self) -> Result<(), AcpError> {
+        self.session.close()?;
+        Ok(())
+    }
+}
+
+impl<S: ConversationStore> Harness<S> {
     /// Persist a request without storing credentials or launching a process.
     pub fn enqueue_acp(
         &mut self,
@@ -74,7 +156,9 @@ impl Harness {
     ) -> Result<State, Error> {
         self.enqueue(key, &runtime(config, profile)?, request, input)
     }
+}
 
+impl<S: ExecutionStore> Harness<S> {
     /// Execute at most one queued request. No automatic retries or background loops.
     pub fn run_next_acp(
         &mut self,
@@ -102,13 +186,18 @@ impl Harness {
         cancel: &CancellationToken,
     ) -> Result<Option<Turn>, AcpError> {
         crate::telemetry::observe("run_next", route.shared.is_some(), || {
-            if cancel.is_cancelled() {
-                return Err(AcpError::Cancelled);
-            }
-            let Some(claim) = self.claim_next(key, &runtime(route.config, profile)?)? else {
-                return Ok((None, "empty"));
+            let engine = AcpRuntime {
+                profile: runtime(route.config, profile)?,
+                route,
+                cancel,
             };
-            Ok((Some(self.execute_acp(claim, route, cancel)?), "completed"))
+            let result = self.run_next(key, &engine)?;
+            let label = if result.is_some() {
+                "completed"
+            } else {
+                "empty"
+            };
+            Ok((result, label))
         })
     }
 
@@ -146,76 +235,12 @@ impl Harness {
         cancel: &CancellationToken,
     ) -> Result<String, AcpError> {
         crate::telemetry::observe("ask", route.shared.is_some(), || {
-            let runtime = runtime(route.config, profile)?;
-            if cancel.is_cancelled() {
-                return Err(AcpError::Cancelled);
-            }
-            let (ticket, resume) = match self.begin(key, &runtime, request, input)? {
-                Start::Replay { output } => return Ok((output, "replayed")),
-                Start::Ready { ticket, resume } => (ticket, resume),
+            let engine = AcpRuntime {
+                profile: runtime(route.config, profile)?,
+                route,
+                cancel,
             };
-            let claim = Claim {
-                ticket,
-                resume,
-                request: request.into(),
-                input: input.into(),
-            };
-            Ok((self.execute_acp(claim, route, cancel)?.output, "completed"))
-        })
-    }
-
-    fn execute_acp(
-        &mut self,
-        claim: Claim,
-        route: Route<'_>,
-        cancel: &CancellationToken,
-    ) -> Result<Turn, AcpError> {
-        let Claim {
-            ticket,
-            resume,
-            request,
-            input,
-        } = claim;
-        let (session_id, mut session) = match route.open(resume, cancel) {
-            Ok(opened) => opened,
-            Err(AcpEngineError::Cancelled) => {
-                self.confirm_cancel(&ticket)?;
-                return Err(AcpError::Cancelled);
-            }
-            Err(error) => {
-                self.cancel_open(&ticket)?;
-                return Err(error.into());
-            }
-        };
-        if cancel.is_cancelled() {
-            session.close()?;
-            self.confirm_cancel(&ticket)?;
-            return Err(AcpError::Cancelled);
-        }
-        if let Err(error) = self.bind(&ticket, &session_id) {
-            session.close()?;
-            self.cancel_open(&ticket)?;
-            return Err(error.into());
-        }
-        let response = session.run(AcpEnginePrompt::text(&input), cancel);
-        // The original prompt must confirm cancellation. A cancel RPC acknowledgement
-        // or close failure alone cannot release a dispatched request.
-        session.close()?;
-        let response = match response {
-            Err(AcpEngineError::Cancelled) => {
-                self.confirm_cancel(&ticket)?;
-                return Err(AcpError::Cancelled);
-            }
-            other => other?,
-        };
-        if response.stop_reason != "end_turn" {
-            return Err(AcpError::Incomplete(response.stop_reason));
-        }
-        self.complete(&ticket, &response.text)?;
-        Ok(Turn {
-            request,
-            input,
-            output: response.text,
+            self.ask_observed(key, request, input, &engine)
         })
     }
 }
