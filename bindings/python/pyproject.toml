@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "agent-harness"
-version = "0.1.0"
+version = "0.1.1"
 description = "Native Python access to the Rust agent-harness"
 requires-python = ">=3.10"
 
