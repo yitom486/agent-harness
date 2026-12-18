@@ -1,0 +1,7 @@
+{
+  "name": "agent-harness-interop-tests",
+  "private": true,
+  "devDependencies": {
+    "@yitom/acp-client": "0.4.9"
+  }
+}
