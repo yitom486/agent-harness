@@ -7,9 +7,15 @@ publish = false
 
 [features]
 default = []
+mcp = ["dep:rmcp", "dep:tokio", "dep:schemars", "dep:serde_json"]
+mcp-interop = ["mcp", "rmcp/client", "tokio/process", "tokio/time"]
 acp = ["dep:agentpools", "dep:agentpools-acp-engine"]
 
 [dependencies]
+rmcp = { version = "=3.16.0", default-features = false, features = ["server", "macros", "transport-io"], optional = true }
+tokio = { version = "1", features = ["rt", "macros", "sync"], optional = true }
+schemars = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
@@ -18,3 +24,8 @@ agentpools-acp-engine = { version = "=0.2.0", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+
+[[bin]]
+name = "agent-harness-memory"
+path = "src/bin/memory.rs"
+required-features = ["mcp"]

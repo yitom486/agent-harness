@@ -61,7 +61,43 @@ assert_eq!(db.claim_next(&key, "local")?.unwrap().request, "r1");
 
 执行中使用专属的 `CancellationToken` 请求停止。领取前令牌已取消时，队列保持原样。领取后，只有确认未发送或原请求明确返回取消且连接成功关闭，适配器才记录取消。仅收到取消指令的回执、等待取消超时或结果不确定时，需核对 `pending`。其他后端自行确认已停止并完成资源清理后才能调用 `confirm_cancel`。取消不会撤销工具已经产生的副作用。
 
-数据库首次打开时在事务内迁移到版本 2。升级保留版本 1 的会话、原生 ID、旧票据和回复。旧版程序无法读取升级后的数据库。队列和会话共用一份请求记录。
+数据库首次打开时在事务内迁移到版本 3。升级保留版本 1 和 2 的会话、原生 ID、旧票据和回复。旧版程序无法读取升级后的数据库。队列和会话共用一份请求记录。
+
+## 记忆与权限
+
+宿主可以把审核过的短笔记关联到一条已完成的问答。每条笔记最多 4096 字节。同一问答重复保存相同内容会返回原 ID。`forget` 要求原会话身份，只删除笔记，保留问答。检索结果带原会话名、通道和请求 ID。宿主可以据此查阅原文，MCP 无法获取聊天全文。笔记是宿主提供的内容，来源关联本身不能证明摘要准确。
+
+```rust
+use agent_harness::{Channel, Harness, Key, Start, memory::{SERVER, SEARCH}};
+let mut db = Harness::open(":memory:")?;
+let main = Key::new("team", "owner", Channel::Main, "default");
+let topic = Key::new("team", "owner", Channel::Topic, "reading");
+let Start::Ready { ticket, .. } = db.begin(&topic, "local", "r1", "Question")? else { unreachable!() };
+db.bind(&ticket, "native")?;
+db.complete(&ticket, "Answer")?;
+db.remember(&topic, "r1", "Review inference questions")?;
+db.set_tool_access(&main, SERVER, SEARCH, true)?;
+assert!(db.search_memory(&main, "inference", 5)?.is_empty());
+db.set_memory_access(&main, &topic, true)?;
+assert_eq!(db.search_memory(&main, "inference", 5)?[0].request, "r1");
+db.set_memory_access(&main, &topic, false)?;
+# Ok::<(), agent_harness::Error>(())
+```
+
+工具权限默认关闭，按会话和精确的服务名、工具名授权。工具获得授权后可访问本会话的笔记。额外来源需要同一工作区、同一用户、一次直接授权，覆盖该来源现有和以后的笔记。权限不会传递。撤销只影响之后的读取，已返回的内容不能收回。内置检索按字面子串匹配，英文 ASCII 忽略大小写，结果按最新保存优先，每次最多 20 条。
+
+## 本地 MCP 服务
+
+`mcp` 特性使用 [MCP 官方 Rust SDK](https://github.com/modelcontextprotocol/rust-sdk) 的工具路由、参数解析和 stdio 传输。默认构建无需 MCP。宿主先调用 `Harness::open` 初始化或升级数据库，再为每个会话独立启动受信任的服务进程。
+
+```sh
+cargo build --locked --features mcp --bin agent-harness-memory
+# 命令行格式：agent-harness-memory DB WORKSPACE PRINCIPAL main|topic NAME
+```
+
+服务以只读方式打开现有数据库，只提供 `memory_search` 和 `memory_get`。工具列表按实时授权过滤，每次读取都在同一数据库快照中核对工具和来源权限。工具参数无法切换会话或修改授权。服务无网络监听端口。验证官方客户端与子进程的交互可执行 `cargo test --locked --features mcp-interop --test mcp`。
+
+宿主负责认证并固定可执行文件、数据库路径和身份参数，参数应使用非敏感标识。不要让不可信的智能体直接读数据库、改启动命令或任意执行本地程序。其他 MCP 服务与智能体自带工具有各自的授权路径。需要使用本库授权表时，负责分发调用的宿主必须在实际执行前检查 `tool_allowed`，单独设置授权记录不会拦截第三方工具。
 
 ## 本地验证
 

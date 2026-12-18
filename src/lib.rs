@@ -5,6 +5,9 @@ use std::{path::Path, time::Duration};
 
 #[cfg(feature = "acp")]
 pub mod acp;
+#[cfg(feature = "mcp")]
+pub mod mcp;
+pub mod memory;
 mod queue;
 pub use queue::{Claim, State, Unfinished};
 
@@ -57,6 +60,10 @@ impl Key {
 pub enum Error {
     #[error("identifier or text is empty, malformed, or too long")]
     Invalid,
+    #[error("access denied")]
+    Denied,
+    #[error("memory requires a completed source turn")]
+    MissingSource,
     #[error("not a supported harness database")]
     DatabaseFormat,
     #[error("request id was used with a different input")]
@@ -128,6 +135,9 @@ fn validate(ids: &[&str]) -> Result<()> {
 
 pub struct Harness(Connection);
 
+const APPLICATION_ID: i32 = 0x41474831;
+const SCHEMA_VERSION: i32 = 3;
+
 fn transaction(db: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
     Ok(db.transaction_with_behavior(TransactionBehavior::Immediate)?)
 }
@@ -157,11 +167,14 @@ impl Harness {
             {
                 tx.execute_batch(include_str!("migrations/001.sql"))?
             }
-            (0x41474831, 1 | 2) => (),
+            (APPLICATION_ID, 1..=SCHEMA_VERSION) => (),
             _ => return Err(Error::DatabaseFormat),
         }
         if version < 2 {
             tx.execute_batch(include_str!("migrations/002.sql"))?;
+        }
+        if version < 3 {
+            tx.execute_batch(include_str!("migrations/003.sql"))?;
         }
         tx.commit()?;
         Ok(Self(db))
