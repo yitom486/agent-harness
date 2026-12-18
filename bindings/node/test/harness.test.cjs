@@ -83,3 +83,116 @@ test('abort reaches the active engine', async (t) => {
   await outcome
   assert.equal((await db.run({ op: 'status', key, request: 'stop' })).kind, 'cancelled')
 })
+
+function sharedOptions({ key, engine, profile }) {
+  return { workspace: key.workspace, principal: key.principal, profile, engine }
+}
+
+async function waitFor(condition) {
+  for (let i = 0; i < 250; i++) {
+    if (condition()) return
+    await delay(20)
+  }
+  assert.fail('condition not met within five seconds')
+}
+
+function processes(dir) {
+  return readFileSync(join(dir, 'processes'), 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+}
+function alive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    if (error.code === 'ESRCH') return false
+    throw error
+  }
+}
+
+test('shared bridge isolates concurrent turns and cancellation, then shuts down', async (t) => {
+  const { db, agent, key, dir } = setup(t)
+  const shared = db.shareAcp(sharedOptions(agent))
+  t.after(() => shared.close())
+  const controller = new AbortController()
+  const blocked = assert.rejects(
+    shared.run({ op: 'ask', key, request: 'a', input: 'wait' }, controller.signal),
+    /cancelled/,
+  )
+  await waitFor(() => existsSync(join(dir, 'waiting')))
+  const other = { ...key, name: 'different' }
+  const prompt = { op: 'ask', key: other, request: 'a', input: 'first' }
+  assert.equal(await shared.run(prompt), 'first')
+  controller.abort()
+  await blocked
+  assert.equal((await db.run({ op: 'status', key, request: 'a' })).kind, 'cancelled')
+  assert.equal(await shared.run(prompt), 'first')
+  await shared.run({ op: 'enqueue', key: other, request: 'b', input: 'next' })
+  assert.equal((await shared.run({ op: 'runNext', key: other })).output, 'first|next')
+  assert.equal(await shared.run({ op: 'ask', key, request: 'b', input: 'clean' }), 'clean')
+  const pids = processes(dir)
+  assert.equal(pids.length, 1)
+  assert.equal(readFileSync(join(dir, 'calls'), 'utf8').match(/session\/prompt/g).length, 4)
+  assert.ok(alive(pids[0].bridge))
+  await Promise.all([shared.close(), shared.close()])
+  await assert.rejects(shared.run(prompt), /closed/)
+  await waitFor(() => !alive(pids[0].bridge) && !alive(pids[0].agent))
+})
+
+test('shared handles reject mismatched owners and unsupported runtimes', async (t) => {
+  const { db, key, agent, dir } = setup(t)
+  const options = sharedOptions(agent)
+  assert.throws(
+    () => db.shareAcp({ ...options, engine: { ...agent.engine, engineRuntime: 'pi-native' } }),
+    /pi-native/,
+  )
+  const shared = db.shareAcp(options)
+  t.after(() => shared.close())
+  for (const changed of [{ principal: 'other' }, { workspace: 'other' }]) {
+    await assert.rejects(
+      shared.run({ op: 'ask', key: { ...key, ...changed }, request: 'x', input: 'text' }),
+      /denied/,
+    )
+  }
+  await assert.rejects(shared.run({ op: 'ask', ...agent, request: 'x', input: 'text' }), /invalid/)
+  assert.equal(existsSync(join(dir, 'processes')), false)
+  assert.deepEqual(await db.run({ op: 'history', key }), [])
+})
+
+test('closing an active shared handle cancels and drains work', async (t) => {
+  const { db, key, agent, dir } = setup(t)
+  const shared = db.shareAcp(sharedOptions(agent))
+  t.after(() => shared.close())
+  const result = assert.rejects(
+    shared.run({ op: 'ask', key, request: 'a', input: 'wait' }),
+    /cancelled/,
+  )
+  await waitFor(() => existsSync(join(dir, 'waiting')))
+  await shared.close()
+  await result
+  assert.equal((await db.run({ op: 'status', key, request: 'a' })).kind, 'cancelled')
+  await waitFor(() => !alive(processes(dir)[0].bridge))
+})
+
+test('matching engine settings do not pool across distinct owners', async (t) => {
+  const { db, agent, key, dir } = setup(t)
+  const alice = db.shareAcp(sharedOptions(agent))
+  const bob = db.shareAcp({ ...sharedOptions(agent), principal: 'other' })
+  const other = { ...key, principal: 'other' }
+  try {
+    const prompt = { op: 'ask', request: 'a' }
+    assert.equal(await alice.run({ ...prompt, key, input: 'one' }), 'one')
+    assert.equal(await bob.run({ ...prompt, key: other, input: 'two' }), 'two')
+    const [first, second] = processes(dir)
+    assert.notEqual(first.bridge, second.bridge)
+    await alice.close()
+    assert.ok(alive(second.bridge))
+    const next = { op: 'ask', request: 'b', key: other, input: 'three' }
+    assert.equal(await bob.run(next), 'two|three')
+    assert.equal(processes(dir).length, 2)
+  } finally {
+    await Promise.all([alice.close(), bob.close()])
+  }
+})

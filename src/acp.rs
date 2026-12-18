@@ -3,10 +3,43 @@ use super::{Claim, Error, Harness, Key, Start, State, Turn, validate};
 pub use agentpools::CancellationToken;
 use agentpools::{AgentBackend, AgentSession};
 pub use agentpools_acp_engine::AcpEngineConfig;
-use agentpools_acp_engine::{AcpEngineBackend, AcpEngineError, AcpEnginePrompt};
+use agentpools_acp_engine::{
+    AcpEngineBackend, AcpEngineError, AcpEnginePrompt, AcpEngineResponse, SharedAcpEngineBackend,
+};
+mod shared;
+pub use shared::SharedAcp;
+type Session = Box<dyn AgentSession<AcpEnginePrompt, AcpEngineResponse, AcpEngineError>>;
+
+struct Route<'a> {
+    config: &'a AcpEngineConfig,
+    shared: Option<&'a SharedAcpEngineBackend>,
+}
+
+impl Route<'_> {
+    fn open(
+        &self,
+        resume: Option<String>,
+        cancel: &CancellationToken,
+    ) -> Result<(String, Session), AcpEngineError> {
+        let mut cfg = self.config.clone();
+        cfg.ephemeral = false;
+        cfg.restore_policy = resume.as_ref().map(|_| "restore-only".into());
+        cfg.resume_session_id = resume;
+        cfg.suppress_replay_updates = Some(true);
+        if let Some(backend) = self.shared {
+            let session = backend.open_with_cancellation(&cfg, cancel)?;
+            Ok((session.session_id().into(), Box::new(session)))
+        } else {
+            let session = AcpEngineBackend.open_with_cancellation(&cfg, cancel)?;
+            Ok((session.session_id().into(), Box::new(session)))
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum AcpError {
+    #[error("pi-native supports one active session per connection, use isolated requests")]
+    SingleSession,
     #[error(transparent)]
     Ledger(#[from] Error),
     #[error(transparent)]
@@ -19,12 +52,14 @@ pub enum AcpError {
 
 fn runtime(config: &AcpEngineConfig, profile: &str) -> Result<String, Error> {
     validate(&[&config.engine_runtime, profile])?;
-    Ok(format!(
+    let name = format!(
         "acp/{}/{}/{}",
         config.engine_runtime.len(),
         config.engine_runtime,
         profile
-    ))
+    );
+    validate(&[&name])?;
+    Ok(name)
 }
 
 impl Harness {
@@ -48,13 +83,31 @@ impl Harness {
         config: &AcpEngineConfig,
         cancel: &CancellationToken,
     ) -> Result<Option<Turn>, AcpError> {
+        self.run_next_via(
+            key,
+            profile,
+            Route {
+                config,
+                shared: None,
+            },
+            cancel,
+        )
+    }
+
+    fn run_next_via(
+        &mut self,
+        key: &Key,
+        profile: &str,
+        route: Route<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Turn>, AcpError> {
         if cancel.is_cancelled() {
             return Err(AcpError::Cancelled);
         }
-        let Some(claim) = self.claim_next(key, &runtime(config, profile)?)? else {
+        let Some(claim) = self.claim_next(key, &runtime(route.config, profile)?)? else {
             return Ok(None);
         };
-        self.execute_acp(claim, config, cancel).map(Some)
+        self.execute_acp(claim, route, cancel).map(Some)
     }
 
     /// The host supplies a stable, non-secret profile identifying the agent and account.
@@ -68,7 +121,29 @@ impl Harness {
         config: &AcpEngineConfig,
         cancel: &CancellationToken,
     ) -> Result<String, AcpError> {
-        let runtime = runtime(config, profile)?;
+        self.ask_via(
+            key,
+            profile,
+            request,
+            input,
+            Route {
+                config,
+                shared: None,
+            },
+            cancel,
+        )
+    }
+
+    fn ask_via(
+        &mut self,
+        key: &Key,
+        profile: &str,
+        request: &str,
+        input: &str,
+        route: Route<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<String, AcpError> {
+        let runtime = runtime(route.config, profile)?;
         if cancel.is_cancelled() {
             return Err(AcpError::Cancelled);
         }
@@ -82,13 +157,13 @@ impl Harness {
             request: request.into(),
             input: input.into(),
         };
-        Ok(self.execute_acp(claim, config, cancel)?.output)
+        Ok(self.execute_acp(claim, route, cancel)?.output)
     }
 
     fn execute_acp(
         &mut self,
         claim: Claim,
-        config: &AcpEngineConfig,
+        route: Route<'_>,
         cancel: &CancellationToken,
     ) -> Result<Turn, AcpError> {
         let Claim {
@@ -97,13 +172,8 @@ impl Harness {
             request,
             input,
         } = claim;
-        let mut cfg = config.clone();
-        cfg.ephemeral = false;
-        cfg.restore_policy = resume.as_ref().map(|_| "restore-only".into());
-        cfg.resume_session_id = resume;
-        cfg.suppress_replay_updates = Some(true);
-        let mut session = match AcpEngineBackend.open_with_cancellation(&cfg, cancel) {
-            Ok(session) => session,
+        let (session_id, mut session) = match route.open(resume, cancel) {
+            Ok(opened) => opened,
             Err(AcpEngineError::Cancelled) => {
                 self.confirm_cancel(&ticket)?;
                 return Err(AcpError::Cancelled);
@@ -118,7 +188,7 @@ impl Harness {
             self.confirm_cancel(&ticket)?;
             return Err(AcpError::Cancelled);
         }
-        if let Err(error) = self.bind(&ticket, session.session_id()) {
+        if let Err(error) = self.bind(&ticket, &session_id) {
             session.close()?;
             self.cancel_open(&ticket)?;
             return Err(error.into());

@@ -28,7 +28,15 @@ assert!(db.history(&main)?.is_empty());
 3. 完整回答使用 `complete` 保存。请求执行期间不持有数据库事务。重放已完成请求直接读取结果。
 4. 遇到中断，使用 `pending` 查询。若 `dispatched` 为假，确认旧执行已停止后使用 `cancel_open` 释放预留，再重试。若为真，说明已获准发送，无法据此确定引擎是否收到请求。先核对引擎状态和可能的外部副作用。确认完整结果后调用 `complete`，或确认旧执行已停止并决定放弃后调用 `abandon`。放弃会保留原请求 ID，且不会回滚原生会话。不会自动重发状态不明的请求。
 
-启用 `acp` 时，`Harness::ask_acp` 封装前三步。宿主传入可信的 `AcpEngineConfig`、取消令牌和稳定的非敏感 profile。profile 应能区分不同智能体、账户及会话存储位置。引擎须支持持久会话和恢复。每次新请求打开并关闭一次连接，禁用临时会话，恢复失败时不切换到新会话。仅将非空、以 `end_turn` 正常结束且成功关闭的回复记为完成。错误后检查 `pending`。当前适配器按请求开关连接，不提供常驻进程池、流式 UI 或模型记忆压缩。
+启用 `acp` 时，`Harness::ask_acp` 封装前三步。宿主传入可信的 `AcpEngineConfig`、取消令牌和稳定的非敏感 profile。profile 应能区分不同智能体、账户及会话存储位置。引擎须支持持久会话和恢复。默认每次新请求打开并关闭一次连接，禁用临时会话，恢复失败时不切换到新会话。仅将非空、以 `end_turn` 正常结束且成功关闭的回复记为完成。错误后检查 `pending`。
+
+## 复用 ACP 桥接进程
+
+`acp::SharedAcp::new` 绑定数据库绝对路径、工作区、用户、profile 和完整引擎配置。首次真正执行时通过 AgentPools 的 `SharedAcpEngineBackend` 启动进程。入队、重复请求和空队列读取都不需要启动进程。宿主可以用 `Arc` 跨工作线程共享同一个句柄。不同句柄不共用进程，切换账户、凭据、工具权限或工作目录时应创建新句柄。
+
+每个会话保留自己的原生 ID 和取消令牌。相同会话仍按顺序处理，多个不同会话可以并行。宿主限制并发数，停止时先取消并等待正在执行的操作，再释放最后一个句柄。共享进程退出可能同时影响多个会话，已获准发送的请求仍需逐条核对。
+
+仅对已验证支持并发打开、独立取消、关闭和恢复多个会话的智能体启用共享。当前 `pi-native` 同时只能激活一个会话，创建共享句柄时会明确报错。使用 `Harness::ask_acp` 或 `Harness::run_next_acp` 继续隔离执行。Code Mode 的支持与多会话支持分别判断。
 
 ## 持久任务队列
 
@@ -102,7 +110,7 @@ cargo build --locked --features mcp-stdio --bin agent-harness-memory
 
 ## TypeScript 原生绑定
 
-[bindings/node](bindings/node/README.md) 使用 napi-rs。Node 或 Bun 进程直接调用 Rust。现有 `acp-client` 仍负责与智能体通信。当前按请求建立 ACP 连接，多个并发请求可能同时有多个桥接进程。Code Mode 通过智能体的能力协商启用，执行环境由智能体提供。Harness 不再额外启动执行器。
+[bindings/node](bindings/node/README.md) 使用 napi-rs。Node 或 Bun 进程直接调用 Rust。现有 `acp-client` 仍负责与智能体通信。可用 `shareAcp` 显式复用支持多会话的桥接进程。Code Mode 通过智能体的能力协商启用，执行环境由智能体提供。Harness 不再额外启动执行器。
 
 在仓库根安装测试依赖并构建本机模块。Pi 验证需要已安装的 Pi CLI，使用回环地址上的受控模型响应检查实际工具输出。
 

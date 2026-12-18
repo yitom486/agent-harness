@@ -18,3 +18,17 @@ db.run({ op: 'ask', key, engine, profile: 'a', input: 'hello' })
 db.run({ op: 'setMemoryAccess', key, allow: true })
 // @ts-expect-error unsupported mode
 db.run({ op: 'runNext', key, profile: 'a', engine: { ...engine, codeMode: 'guess' } })
+
+const shared = db.shareAcp({
+  workspace: 'a',
+  principal: 'b',
+  profile: 'local',
+  engine: { cwd: '/private', engineRuntime: 'custom' },
+})
+const response: Promise<string> = shared.run({ op: 'ask', key, request: 'x', input: 'hello' })
+const queued: Promise<State> = shared.run({ op: 'enqueue', key, request: 'y', input: 'hello' })
+// @ts-expect-error a shared handle cannot change its engine
+shared.run({ op: 'runNext', key, engine })
+// @ts-expect-error only ACP execution methods belong to the shared handle
+shared.run({ op: 'history', key })
+const closed: Promise<void> = shared.close()

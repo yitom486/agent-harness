@@ -257,3 +257,67 @@ fn next_task_can_resume_the_same_thread_after_cancellation() {
     let (_, _, result) = cancel_while_running("wait", true);
     assert!(matches!(result, Err(AcpError::Cancelled)));
 }
+
+#[test]
+#[ignore = "requires Node and the published ACP sidecar, see README"]
+fn shared_and_isolated_routes_share_receipts_but_never_share_owners() {
+    use agent_harness::acp::SharedAcp;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let path = dir.path().join("db.sqlite");
+    let main = Key::new("org", "alice", Channel::Main, "default");
+    let other = Key::new("org", "bob", Channel::Main, "default");
+    let topic = Key::new("org", "alice", Channel::Topic, "reading");
+    let cancel = CancellationToken::default();
+    let mut db = Harness::open(&path).unwrap();
+    let open = || SharedAcp::new(&path, "org", "alice", "local", cfg.clone()).unwrap();
+    let shared = open();
+    let count = || {
+        fs::read_to_string(dir.path().join("processes"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert!(matches!(
+        shared.ask(&other, "1", "secret", &cancel),
+        Err(AcpError::Ledger(Error::Denied))
+    ));
+    assert!(matches!(
+        shared.enqueue(&other, "1", "secret"),
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        shared.run_next(&other, &cancel),
+        Err(AcpError::Ledger(Error::Denied))
+    ));
+    shared.enqueue(&main, "1", "first").unwrap();
+    assert!(!dir.path().join("processes").exists());
+    assert_eq!(
+        shared.run_next(&main, &cancel).unwrap().unwrap().output,
+        "first"
+    );
+    assert_eq!(shared.ask(&topic, "1", "topic", &cancel).unwrap(), "topic");
+    assert_eq!(
+        shared.ask(&main, "2", "next", &cancel).unwrap(),
+        "first|next"
+    );
+    assert_eq!(count(), 1);
+    drop(shared);
+    assert_eq!(
+        db.ask_acp(&main, "local", "2", "next", &cfg, &cancel)
+            .unwrap(),
+        "first|next"
+    );
+    let replacement = open();
+    assert_eq!(
+        replacement.ask(&main, "2", "next", &cancel).unwrap(),
+        "first|next"
+    );
+    assert_eq!(count(), 1);
+    assert_eq!(
+        replacement.ask(&main, "3", "again", &cancel).unwrap(),
+        "first|next|again"
+    );
+    assert_eq!(count(), 2);
+    assert_eq!(db.history(&main).unwrap().len(), 3);
+}

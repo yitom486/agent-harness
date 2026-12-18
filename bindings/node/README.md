@@ -27,3 +27,25 @@ const reply = await db.run({
 `codeMode` 向支持该扩展的智能体请求程序化工具调用。未声明支持能力时，测试使用的 ACP 桥保留原生工具模式。智能体负责执行环境及工具权限。配置值本身不能证明代码已执行。
 
 应用认证用户后构造命令，按租户限制数据库路径、身份、工具、引擎配置和恢复票据。不要把整个 `run` 暴露给模型、浏览器或远程调用方。向模型暴露记忆时，由宿主注册受限的只读工具，调用 `searchMemory` 和 `getMemory`，绑定可信身份。只有宿主可以修改权限。
+
+## 共享多会话连接
+
+已验证智能体支持多会话时，按固定身份和配置创建一个句柄，多次调用期间保留该句柄。默认的 `db.run` 仍按请求隔离，适合 `pi-native` 等仅支持单个活跃会话的运行时。
+
+```ts
+const bridge = db.shareAcp({
+  workspace: key.workspace,
+  principal: key.principal,
+  profile: 'local-account',
+  engine: multiSessionEngine,
+})
+try {
+  const first = await bridge.run({ op: 'ask', key, request: 'a', input: 'First question' })
+  await bridge.run({ op: 'enqueue', key, request: 'b', input: 'Follow-up' })
+  const next = await bridge.run({ op: 'runNext', key })
+} finally {
+  await bridge.close()
+}
+```
+
+宿主负责限制并发数。每个操作可以传入独立的 `AbortSignal`。调用 `close()` 后立即拒绝新任务，取消执行中的调用，等它们结束后释放进程。多次关闭返回同一个 Promise。已入队但未领取的任务保留在 SQLite 中。使用 `db.run` 查询状态、处理未决请求和管理权限。引擎配置由句柄固定，每次调用不能另传 profile 或 engine。跨用户、跨工作区的调用会被拒绝。不要让权限不同的工具配置使用同一个句柄。

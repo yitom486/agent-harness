@@ -62,8 +62,26 @@ type Operations = {
 }
 export type Command = { [K in keyof Operations]: { op: K } & Operations[K][0] }[keyof Operations]
 
+export type SharedOptions = Pick<Key, 'workspace' | 'principal'> & {
+  profile: string
+  engine: Engine
+}
+export type SharedCommand = {
+  [K in 'ask' | 'enqueue' | 'runNext']: { op: K; engine?: never; profile?: never } & Omit<
+    Operations[K][0],
+    'engine' | 'profile'
+  >
+}['ask' | 'enqueue' | 'runNext']
+
+/** Owns one bridge for a verified multi-session agent. Always await close(). */
+export interface SharedAcp {
+  run<C extends SharedCommand>(command: C, signal?: AbortSignal): Promise<Operations[C['op']][1]>
+  close(): Promise<void>
+}
+
 /** Privileged host API. Never forward untrusted requests directly. */
 export class Harness {
   constructor(absoluteDatabasePath: string)
+  shareAcp(options: SharedOptions): SharedAcp
   run<C extends Command>(command: C, signal?: AbortSignal): Promise<Operations[C['op']][1]>
 }

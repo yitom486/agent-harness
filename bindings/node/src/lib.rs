@@ -1,4 +1,5 @@
 //! Native host API. No network listener or application daemon.
+mod shared;
 use agent_harness::{
     Channel, Harness, Key, Ticket,
     acp::{AcpEngineConfig, CancellationToken},
