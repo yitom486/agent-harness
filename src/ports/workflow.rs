@@ -1,13 +1,17 @@
 use crate::{
-    Channel, Checkpoint, Key, PendingStep, Result, Step, StepAction, StepClaim, Ticket,
+    Channel, Checkpoint, Key, PendingStep, Result, Step, StepAction, StepClaim, Task, Ticket,
     UnfinishedWorkflow,
 };
 
 /// Each operation is atomic and scoped by the full conversation identity and run.
 /// Preserve plan order, reject plan drift and never reclaim an active step by age.
-/// Only the earliest incomplete step may be claimed. Rotate tickets on every claim,
+/// Claim only ready tasks within the persisted concurrency limit. Ordered plans
+/// have a limit of one. Expansion commits with the parent result and gates all
+/// existing successors on completion of the child graph. Rotate tickets on every claim,
 /// preserve effect IDs, and enforce transitions against the current ticket and phase.
 pub trait WorkflowStore {
+    fn start_graph(&mut self, key: &Key, run: &str, tasks: &[Task], parallelism: u16)
+    -> Result<()>;
     fn start_workflow(&mut self, key: &Key, run: &str, steps: &[Step]) -> Result<()>;
     fn workflow(&self, key: &Key, run: &str) -> Result<Vec<Checkpoint>>;
     fn unfinished_workflows(
@@ -17,7 +21,7 @@ pub trait WorkflowStore {
         channel: Channel,
     ) -> Result<Vec<UnfinishedWorkflow>>;
     fn claim_step(&mut self, key: &Key, run: &str) -> Result<Option<StepClaim>>;
-    fn pending_step(&self, key: &Key, run: &str) -> Result<Option<PendingStep>>;
+    fn pending_steps(&self, key: &Key, run: &str) -> Result<Vec<PendingStep>>;
     fn update_step(
         &mut self,
         key: &Key,

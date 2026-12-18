@@ -1,11 +1,11 @@
 use super::Harness;
 use crate::{
     Channel, Checkpoint, Error, Key, PendingStep, Result, Step, StepAction, StepClaim, StepResult,
-    Ticket, UnfinishedWorkflow, ports::WorkflowStore, validate,
+    Task, Ticket, UnfinishedWorkflow, ports::WorkflowStore, validate,
 };
 use std::collections::HashSet;
 
-fn validate_run(key: &Key, run: &str) -> Result<()> {
+pub(super) fn validate_run(key: &Key, run: &str) -> Result<()> {
     validate(&key.parts())?;
     validate(&[run])
 }
@@ -51,7 +51,11 @@ impl<S: WorkflowStore> Harness<S> {
 
     pub fn pending_step(&self, key: &Key, run: &str) -> Result<Option<PendingStep>> {
         validate_run(key, run)?;
-        self.store.pending_step(key, run)
+        let mut steps = self.store.pending_steps(key, run)?;
+        if steps.len() > 1 {
+            return Err(Error::MultiplePending);
+        }
+        Ok(steps.pop())
     }
 
     pub fn update_step(
@@ -63,8 +67,14 @@ impl<S: WorkflowStore> Harness<S> {
     ) -> Result<()> {
         validate_run(key, run)?;
         validate(&[ticket.as_str()])?;
-        if matches!(&action, StepAction::Complete { output } if output.trim().is_empty()) {
-            return Err(Error::Invalid);
+        match &action {
+            StepAction::Complete { output } | StepAction::Expand { output, .. }
+                if output.trim().is_empty() =>
+            {
+                return Err(Error::Invalid);
+            }
+            StepAction::Expand { tasks, .. } => validate_graph(tasks)?,
+            _ => (),
         }
         self.store.update_step(key, run, ticket, action)
     }
@@ -105,5 +115,57 @@ impl<S: WorkflowStore> Harness<S> {
             id: step.id,
             output,
         }))
+    }
+}
+
+fn validate_graph(tasks: &[Task]) -> Result<()> {
+    use petgraph::{algo::toposort, graph::DiGraph};
+    use std::collections::HashMap;
+
+    if tasks.is_empty() {
+        return Err(Error::Invalid);
+    }
+    let mut graph = DiGraph::<(), (), usize>::default();
+    let mut ids = HashMap::new();
+    for task in tasks {
+        validate(&[&task.id])?;
+        if task.input.trim().is_empty() || ids.insert(&task.id, graph.add_node(())).is_some() {
+            return Err(Error::Invalid);
+        }
+    }
+    for task in tasks {
+        let mut seen = HashSet::new();
+        for dependency in &task.depends_on {
+            let parent = ids.get(dependency).ok_or(Error::InvalidDependencies)?;
+            if !seen.insert(parent) {
+                return Err(Error::InvalidDependencies);
+            }
+            graph.add_edge(*parent, ids[&task.id], ());
+        }
+    }
+    toposort(&graph, None).map_err(|_| Error::InvalidDependencies)?;
+    Ok(())
+}
+
+impl<S: WorkflowStore> Harness<S> {
+    /// The limit is shared across all hosts claiming this graph.
+    pub fn start_graph(
+        &mut self,
+        key: &Key,
+        run: &str,
+        tasks: &[Task],
+        parallelism: u16,
+    ) -> Result<()> {
+        validate_run(key, run)?;
+        if parallelism == 0 {
+            return Err(Error::Invalid);
+        }
+        validate_graph(tasks)?;
+        self.store.start_graph(key, run, tasks, parallelism)
+    }
+
+    pub fn pending_steps(&self, key: &Key, run: &str) -> Result<Vec<PendingStep>> {
+        validate_run(key, run)?;
+        self.store.pending_steps(key, run)
     }
 }

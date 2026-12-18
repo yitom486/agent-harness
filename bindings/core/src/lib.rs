@@ -1,12 +1,22 @@
 //! Native host API. No network listener or application daemon.
 pub use agent_harness::acp::{CancellationToken, SharedAcp};
-use agent_harness::{Channel, Harness, Key, Step, StepAction, Ticket, acp::AcpEngineConfig};
+use agent_harness::{Channel, Harness, Key, Step, StepAction, Task, Ticket, acp::AcpEngineConfig};
 use agentpools_acp_engine::AcpEngineAgentOptions;
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Command {
+    StartGraph {
+        key: Key,
+        run: String,
+        tasks: Vec<Task>,
+        parallelism: u16,
+    },
+    PendingSteps {
+        key: Key,
+        run: String,
+    },
     StartWorkflow {
         key: Key,
         run: String,
@@ -168,6 +178,13 @@ impl Command {
     ) -> std::result::Result<String, Failure> {
         use Command::*;
         match self {
+            StartGraph {
+                key,
+                run,
+                tasks,
+                parallelism,
+            } => encode(db.start_graph(&key, &run, &tasks, parallelism)?),
+            PendingSteps { key, run } => encode(db.pending_steps(&key, &run)?),
             StartWorkflow { key, run, steps } => encode(db.start_workflow(&key, &run, &steps)?),
             Workflow { key, run } => encode(db.workflow(&key, &run)?),
             ClaimStep { key, run } => encode(db.claim_step(&key, &run)?),

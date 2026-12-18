@@ -7,7 +7,8 @@ pub mod ports;
 mod telemetry;
 mod workflow;
 pub use workflow::{
-    Checkpoint, PendingStep, Step, StepAction, StepClaim, StepResult, UnfinishedWorkflow,
+    Checkpoint, Evidence, PendingStep, Step, StepAction, StepClaim, StepResult, Task,
+    UnfinishedWorkflow,
 };
 
 #[cfg(feature = "acp")]
@@ -29,6 +30,10 @@ pub use application::Harness;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("task dependencies must be unique, known and acyclic")]
+    InvalidDependencies,
+    #[error("multiple active steps, use pending_steps")]
+    MultiplePending,
     #[error("workflow not found")]
     WorkflowMissing,
     #[error("workflow id was already used with a different plan")]

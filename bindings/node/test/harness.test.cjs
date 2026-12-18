@@ -224,3 +224,31 @@ test('workflow recovers a completed ACP receipt without another prompt', async (
   const { workspace, principal, channel } = key
   assert.deepEqual(await db.run({ op: 'unfinishedWorkflows', workspace, principal, channel }), [])
 })
+
+test('graph expansion and concurrent claims share one persisted limit', async (t) => {
+  const { db, key, dir } = setup(t)
+  const job = { key, run: 'graph' }
+  const task = (id, dependsOn = []) => ({ id, input: id, dependsOn })
+  const ops = (op) => ({ op, ...job })
+  const update = (ticket, action) => db.run({ ...ops('updateStep'), ticket, action })
+  await db.run({ ...ops('startGraph'), parallelism: 2, tasks: [task('plan'), task('join', ['plan'])] })
+  const { ticket } = await db.run(ops('claimStep'))
+  await update(ticket, 'dispatch')
+  await update(ticket, { expand: { output: 'plan', tasks: ['x', 'y', 'z'].map(id => task(id)) } })
+  const attempts = await Promise.allSettled(Array.from({ length: 5 }, () =>
+    new Harness(join(dir, 'db')).run(ops('claimStep'))))
+  assert.equal(attempts.filter(x => x.status === 'fulfilled').length, 2)
+  const pending = await db.run(ops('pendingSteps'))
+  assert.deepEqual(pending.map(p => p.id), ['x', 'y'])
+  await assert.rejects(db.run(ops('pendingStep')), /multiple active/)
+  for (const p of pending) {
+    await update(p.ticket, 'dispatch')
+    await update(p.ticket, { complete: { output: p.id } })
+  }
+  const last = await db.run(ops('claimStep'))
+  assert.equal(last.step.id, 'z')
+  await assert.rejects(db.run(ops('claimStep')), /unresolved/)
+  await update(last.ticket, 'dispatch')
+  await update(last.ticket, { complete: { output: 'z' } })
+  assert.equal((await db.run(ops('claimStep'))).step.id, 'join')
+})

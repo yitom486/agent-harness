@@ -1,5 +1,6 @@
 import json
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -121,6 +122,42 @@ class HarnessTests(unittest.TestCase):
             "cancelled",
         )
 
+    def test_graph_limit_is_shared_across_processes(self):
+        scope = {"key": self.key, "run": "batch"}
+        tasks = [{"id": str(i), "input": "work", "dependsOn": []} for i in range(5)]
+        self.db.run(dict(scope, op="startGraph", tasks=tasks, parallelism=2))
+
+        def claim(_):
+            return subprocess.check_output(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    """
+import json, sys
+from agent_harness import Harness
+db = Harness(sys.argv[1])
+try:
+    print(db.run(json.loads(sys.argv[2]))["step"]["id"])
+except RuntimeError as error:
+    if "unresolved turn" not in str(error):
+        raise
+    print("busy")
+""",
+                    str(self.path),
+                    json.dumps(dict(scope, op="claimStep")),
+                ],
+                text=True,
+                timeout=15,
+            ).strip()
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            self.assertCountEqual(
+                pool.map(claim, range(5)), ["0", "1", "busy", "busy", "busy"]
+            )
+        active = self.db.run(dict(scope, op="pendingSteps"))
+        self.assertEqual([item["id"] for item in active], ["0", "1"])
+
     @unittest.skipUnless(
         (ROOT / "bindings/node/agent-harness.node").exists(),
         "build the Node binding first",
@@ -160,6 +197,10 @@ finish()
         with self.assertRaises(RuntimeError):
             self.db.run(dict(scope, op="updateStep", ticket=claim["ticket"], action="release"))
 
+    @unittest.skipUnless(
+        (ROOT / "bindings/node/agent-harness.node").exists(),
+        "build the Node binding first",
+    )
     def test_read_from_node(self):
         self.db.run(
             {

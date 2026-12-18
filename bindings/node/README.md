@@ -97,3 +97,27 @@ if (claim) {
 ```
 
 重启后通过 `unfinishedWorkflows`、`workflow` 和 `pendingStep` 核对进度。如果步骤只调用一次 ACP 且使用 `effectId` 作为 `request`，可以先查该会话的 `status`，用已经完成的原回复补录结果。不要在异常处理里自动释放或重发。
+
+## 动态任务图
+
+`db.run` 使用 Rust 的[依赖检查和并发限制](../../README.md#动态依赖与限量并行)。下面的初始计划只有一项规划任务和一项汇总任务。宿主确认规划结果后，用一次写入补上两条并行分支。
+
+```ts
+const scope = { key, run: 'batch' }
+const tasks = [
+  { id: 'plan', input: 'source', dependsOn: [] },
+  { id: 'join', input: 'summary', dependsOn: ['plan'] },
+]
+await db.run({ op: 'startGraph', ...scope, tasks, parallelism: 2 })
+const claim = await db.run({ op: 'claimStep', ...scope })
+if (claim?.step.id === 'plan') {
+  const update = { op: 'updateStep' as const, ...scope, ticket: claim.ticket }
+  await db.run({ ...update, action: 'dispatch' })
+  const children = ['a', 'b'].map(id => ({ id, input: id, dependsOn: [] }))
+  await db.run({ ...update, action: { expand: { output: 'two parts', tasks: children } } })
+} else if (claim) {
+  await db.run({ op: 'updateStep', ...scope, ticket: claim.ticket, action: 'release' })
+}
+```
+
+示例演示新任务。重启后先用 `pendingSteps` 检查所有活动票据。领取到其他步骤时必须按其 ID 分派或在发送前释放票据。

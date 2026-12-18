@@ -37,6 +37,7 @@ type Tool = Scoped & { server: string; tool: string }
 
 export type TurnCounts = Record<State['kind'], number>
 export type Step = { id: string; input: string }
+export type Task = Step & { dependsOn: string[] }
 export type Checkpoint = { id: string; state: State }
 export type StepClaim = { step: Step; effectId: string; ticket: string }
 export type PendingStep = { id: string; effectId: string; ticket: string; dispatched: boolean }
@@ -46,8 +47,11 @@ export type StepAction =
   | 'retryAfterNoEffect'
   | 'abandon'
   | { complete: { output: string } }
+  | { expand: { output: string; tasks: Task[] } }
 type Workflow = Scoped & { run: string }
 type Operations = {
+  startGraph: [Workflow & { tasks: Task[]; parallelism: number }, null]
+  pendingSteps: [Workflow, PendingStep[]]
   startWorkflow: [Workflow & { steps: Step[] }, null]
   workflow: [Workflow, Checkpoint[]]
   claimStep: [Workflow, StepClaim | null]

@@ -1,4 +1,4 @@
-//! A workflow is a fixed, ordered plan owned by a trusted host. No implicit retries.
+//! The trusted host can submit an ordered plan or a dependency graph.
 use crate::{State, Ticket};
 use serde::{Deserialize, Serialize};
 
@@ -57,8 +57,30 @@ pub enum StepAction {
     Complete {
         output: String,
     },
+    /// Atomically checkpoint this task and attach a child graph before all successors.
+    Expand {
+        output: String,
+        tasks: Vec<Task>,
+    },
     /// The host has independently verified termination and absence of effects.
     RetryAfterNoEffect,
     /// Stop the workflow after reconciling this dispatched step.
     Abandon,
+}
+
+/// Dependencies must name other tasks in the same submitted batch.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Task {
+    pub id: String,
+    pub input: String,
+    pub depends_on: Vec<String>,
+}
+
+/// Evidence supplied by the trusted host after checking the original worker and service.
+pub enum Evidence {
+    Unknown,
+    Completed(String),
+    Expanded { output: String, tasks: Vec<Task> },
+    StoppedWithoutEffect,
 }

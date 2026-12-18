@@ -50,3 +50,20 @@ target/check-python/bin/python -I bindings/python/tests/stress_workflow.py
 ```
 
 四个进程竞争同一条 1,000 步顺序工作流。脚本在领取后、发送授权提交后和外部写入后三个位置分别终止一个测试进程。父进程确认退出，核对独立文件回执，按结果释放、重试或补录。最后逐步校验输出、幂等标识和 SQLite 完整性。此测试覆盖宿主按回执恢复的流程，外部工具需要提供自己的可核对记录。
+
+## 动态任务图
+
+`db.run` 使用 Rust 的[依赖检查和并发限制](../../README.md#动态依赖与限量并行)。下面的两个工作进程可以分别领取 a 和 b。两项都完成后，才可领取 join。
+
+```python
+job = {"key": key, "run": "batch"}
+tasks = [
+    {"id": "a", "input": "alpha", "dependsOn": []},
+    {"id": "b", "input": "beta", "dependsOn": []},
+    {"id": "join", "input": "summary", "dependsOn": ["a", "b"]},
+]
+db.run(dict(job, op="startGraph", tasks=tasks, parallelism=2))
+active = db.run(dict(job, op="pendingSteps"))
+```
+
+仍通过 `claimStep` 领取任务。需要动态拆分时，在 `dispatch` 后提交 `updateStep`，使用 `{"expand": {"output": result, "tasks": children}}` 作为 action。新增子任务的依赖只能引用同一批子任务。

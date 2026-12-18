@@ -38,3 +38,9 @@ const claim: Promise<import('..').StepClaim | null> = db.run({ op: 'claimStep', 
 db.run({ op: 'updateStep', ...run, ticket: 'opaque', action: { complete: { output: 'saved' } } })
 // @ts-expect-error no unconditional retry
 db.run({ op: 'updateStep', ...run, ticket: 'opaque', action: 'retry' })
+const tasks = [{ id: 'plan', input: 'source', dependsOn: [] }]
+db.run({ op: 'startGraph', ...run, parallelism: 2, tasks })
+db.run({ op: 'updateStep', ...run, ticket: 'opaque', action: { expand: { output: 'ok', tasks } } })
+const pending: Promise<import('..').PendingStep[]> = db.run({ op: 'pendingSteps', ...run })
+// @ts-expect-error graph limits must be explicit
+db.run({ op: 'startGraph', ...run, tasks })

@@ -1,7 +1,8 @@
+mod graph;
 use super::{SqliteStore, changed, ledger::decode_state, transaction};
 use crate::{
-    Channel, Checkpoint, Error, Key, PendingStep, Result, Step, StepAction, StepClaim, Ticket,
-    UnfinishedWorkflow, ports::WorkflowStore,
+    Channel, Checkpoint, Error, Key, PendingStep, Result, Step, StepAction, StepClaim, Task,
+    Ticket, UnfinishedWorkflow, ports::WorkflowStore,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -43,16 +44,66 @@ fn cancel_remaining(db: &Connection, id: i64) -> Result<usize> {
     )?)
 }
 
+fn register(db: &Connection, key: &Key, run: &str) -> Result<(i64, usize)> {
+    let inserted = db.execute(
+        "INSERT INTO workflows(workspace,principal,channel,name,run) VALUES (?,?,?,?,?)
+             ON CONFLICT(workspace,principal,channel,name,run) DO NOTHING",
+        scope(key, run),
+    )?;
+    let id = workflow_id(db, key, run)?;
+
+    Ok((id, inserted))
+}
+
+fn next_ordered(db: &Connection, id: i64) -> Result<Option<i64>> {
+    let next: Option<(i64, String)> = db
+        .query_row(
+            "SELECT position,phase FROM workflow_steps
+             WHERE workflow=? AND phase != 'done' ORDER BY position LIMIT 1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((position, phase)) = next else {
+        return Ok(None);
+    };
+    match phase.as_str() {
+        "queued" => (),
+        "opening" | "sent" => return Err(Error::Pending),
+        "abandoned" => return Err(Error::Abandoned),
+        "cancelled" => return Err(Error::Cancelled),
+        _ => return Err(Error::DatabaseFormat),
+    }
+
+    Ok(Some(position))
+}
+
 impl WorkflowStore for SqliteStore {
+    fn start_graph(
+        &mut self,
+        key: &Key,
+        run: &str,
+        tasks: &[Task],
+        parallelism: u16,
+    ) -> Result<()> {
+        let tx = transaction(&mut self.0)?;
+        let (id, inserted) = register(&tx, key, run)?;
+        if inserted == 0 {
+            graph::verify(&tx, id, tasks, parallelism)?;
+        } else {
+            graph::initialize(&tx, id, tasks, parallelism)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn start_workflow(&mut self, key: &Key, run: &str, steps: &[Step]) -> Result<()> {
         let tx = transaction(&mut self.0)?;
-        let inserted = tx.execute(
-            "INSERT INTO workflows(workspace,principal,channel,name,run) VALUES (?,?,?,?,?)
-             ON CONFLICT(workspace,principal,channel,name,run) DO NOTHING",
-            scope(key, run),
-        )?;
-        let id = workflow_id(&tx, key, run)?;
+        let (id, inserted) = register(&tx, key, run)?;
         if inserted == 0 {
+            if graph::limit(&tx, id)?.is_some() {
+                return Err(Error::PlanConflict);
+            }
             verify_plan(&tx, id, steps)?;
         } else {
             let mut insert = tx.prepare(
@@ -106,24 +157,13 @@ impl WorkflowStore for SqliteStore {
     fn claim_step(&mut self, key: &Key, run: &str) -> Result<Option<StepClaim>> {
         let tx = transaction(&mut self.0)?;
         let id = workflow_id(&tx, key, run)?;
-        let next: Option<(i64, String)> = tx
-            .query_row(
-                "SELECT position,phase FROM workflow_steps
-             WHERE workflow=? AND phase != 'done' ORDER BY position LIMIT 1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((position, phase)) = next else {
+        let position = match graph::limit(&tx, id)? {
+            Some(limit) => graph::ready(&tx, id, limit)?,
+            None => next_ordered(&tx, id)?,
+        };
+        let Some(position) = position else {
             return Ok(None);
         };
-        match phase.as_str() {
-            "queued" => (),
-            "opening" | "sent" => return Err(Error::Pending),
-            "abandoned" => return Err(Error::Abandoned),
-            "cancelled" => return Err(Error::Cancelled),
-            _ => return Err(Error::DatabaseFormat),
-        }
         let claim = tx.query_row(
             "UPDATE workflow_steps SET phase='opening',ticket=lower(hex(randomblob(16)))
              WHERE workflow=? AND position=? AND phase='queued' RETURNING step,input,effect_id,ticket",
@@ -138,24 +178,22 @@ impl WorkflowStore for SqliteStore {
         Ok(Some(claim))
     }
 
-    fn pending_step(&self, key: &Key, run: &str) -> Result<Option<PendingStep>> {
+    fn pending_steps(&self, key: &Key, run: &str) -> Result<Vec<PendingStep>> {
         let id = workflow_id(&self.0, key, run)?;
-        Ok(self
-            .0
-            .query_row(
-                "SELECT step,effect_id,ticket,phase='sent' FROM workflow_steps
-             WHERE workflow=? AND phase IN ('opening','sent')",
-                [id],
-                |r| {
-                    Ok(PendingStep {
-                        id: r.get(0)?,
-                        effect_id: r.get(1)?,
-                        ticket: Ticket(r.get(2)?),
-                        dispatched: r.get(3)?,
-                    })
-                },
-            )
-            .optional()?)
+        let mut query = self.0.prepare(
+            "SELECT step,effect_id,ticket,phase='sent' FROM workflow_steps
+             WHERE workflow=? AND phase IN ('opening','sent') ORDER BY position",
+        )?;
+        Ok(query
+            .query_map([id], |r| {
+                Ok(PendingStep {
+                    id: r.get(0)?,
+                    effect_id: r.get(1)?,
+                    ticket: Ticket(r.get(2)?),
+                    dispatched: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     fn update_step(
@@ -165,15 +203,30 @@ impl WorkflowStore for SqliteStore {
         ticket: &Ticket,
         action: StepAction,
     ) -> Result<()> {
+        let tx = transaction(&mut self.0)?;
+        let id = workflow_id(&tx, key, run)?;
         let (from, to, output) = match action {
             StepAction::Release => ("opening", "queued", None),
             StepAction::Dispatch => ("opening", "sent", None),
             StepAction::Complete { output } => ("sent", "done", Some(output)),
+            StepAction::Expand { output, tasks } => {
+                let parent: String = tx.query_row(
+                    "SELECT step FROM workflow_steps WHERE workflow=? AND ticket=? AND phase='sent'",
+                    params![id, ticket.as_str()],
+                    |r| r.get(0),
+                ).optional()?.ok_or(Error::Stale)?;
+                if graph::stopped(&tx, id)? {
+                    return Err(Error::Abandoned);
+                }
+                graph::expand(&tx, id, &parent, &tasks)?;
+                ("sent", "done", Some(output))
+            }
+            StepAction::RetryAfterNoEffect if graph::stopped(&tx, id)? => {
+                ("sent", "cancelled", None)
+            }
             StepAction::RetryAfterNoEffect => ("sent", "queued", None),
             StepAction::Abandon => ("sent", "abandoned", None),
         };
-        let tx = transaction(&mut self.0)?;
-        let id = workflow_id(&tx, key, run)?;
         changed(tx.execute(
             "UPDATE workflow_steps SET phase=?1,output=?2,
              ticket=CASE WHEN ?1='sent' THEN ticket ELSE NULL END
@@ -181,6 +234,12 @@ impl WorkflowStore for SqliteStore {
             params![to, output, id, ticket.as_str(), from],
         )?)?;
         if to == "abandoned" {
+            // Revoke unsent siblings atomically. Already dispatched work still needs evidence.
+            tx.execute(
+                "UPDATE workflow_steps SET phase='cancelled',ticket=NULL
+                        WHERE workflow=? AND phase='opening'",
+                [id],
+            )?;
             cancel_remaining(&tx, id)?;
         }
         tx.commit()?;

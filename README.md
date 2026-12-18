@@ -1,6 +1,6 @@
 # agent-harness
 
-独立 Rust 库。它为应用保存逻辑会话、原生会话 ID 和每次请求的处理结果。默认只使用 SQLite。启用 `acp` 后，可以通过 AgentPools 的 ACP 适配器发起同步文本请求。
+独立 Rust 库。它为应用保存逻辑会话、原生会话 ID 和每次请求的处理结果。默认使用 SQLite 存储，Rust 调度器通过 petgraph 检查任务依赖。启用 `acp` 后，可以通过 AgentPools 的 ACP 适配器发起同步文本请求。
 
 ## 核心与适配器
 
@@ -84,11 +84,11 @@ assert_eq!(db.claim_next(&key, "local")?.unwrap().request, "r1");
 
 执行中使用专属的 `CancellationToken` 请求停止。领取前令牌已取消时，队列保持原样。领取后，只有确认未发送或原请求明确返回取消且连接成功关闭，适配器才记录取消。仅收到取消指令的回执、等待取消超时或结果不确定时，需核对 `pending`。其他后端自行确认已停止并完成资源清理后才能调用 `confirm_cancel`。取消不会撤销工具已经产生的副作用。
 
-数据库首次打开时在事务内迁移到版本 4。升级保留版本 1 至 3 的会话、原生 ID、旧票据、回复和已有记忆。旧版程序无法读取升级后的数据库。队列和会话共用一份请求记录。
+数据库首次打开时在事务内迁移到版本 5。升级保留版本 1 至 4 的会话、原生 ID、旧票据、回复、已有记忆和顺序任务。旧版程序无法读取升级后的数据库。队列和会话共用一份请求记录。
 
 ## 步骤级恢复
 
-工作流使用同一数据库中的独立记录。宿主按逻辑会话和稳定的 `run` 标识提交有序计划。步骤 ID 在计划内唯一，输入应包含足以区分版本的内容或不可变引用。重启后可以再次提交相同计划，修改顺序、增删步骤或变更输入需要新的 `run`。工作流不会自动写进聊天历史。显式调用 `ask` 仍按原规则记录对话。
+工作流使用同一数据库中的独立记录。使用 `start_workflow` 时，宿主按逻辑会话和稳定的 `run` 标识提交有序计划。步骤 ID 在计划内唯一，输入应包含足以区分版本的内容或不可变引用。重启后可以再次提交相同计划，修改顺序、增删步骤或变更输入需要新的 `run`。工作流不会自动写进聊天历史。显式调用 `ask` 仍按原规则记录对话。
 
 ```rust
 use agent_harness::{Channel, Harness, Key, Step};
@@ -124,6 +124,42 @@ assert!(db.claim_step(&key, "normalize-v1")?.is_none());
 | `Cancelled` 或 `Abandoned` | 任务终止，重提相同计划不会重置。 |
 
 超时、异常退出、回调报错或本地提交失败都无法证明外部操作没有发生。库不会自动重发不确定的步骤，也无法保证第三方服务只写入一次。检查点只覆盖宿主显式划分的步骤。
+
+## 动态依赖与限量并行
+
+用 `start_graph` 创建有向无环图。每个任务的 `depends_on` 列出同批次中必须先完成的任务。提交顺序可以与依赖顺序不同。Rust 在写入前拒绝循环、重复 ID、重复依赖和未知依赖。重启时可重提相同的初始任务和并发上限，已扩展的任务会保留。改变初始任务顺序、输入、依赖集合或上限需要新建 `run`。
+
+```rust
+use agent_harness::{Channel, Harness, Key, Task};
+let mut db = Harness::open(":memory:")?;
+let key = Key::new("team", "owner", Channel::Topic, "documents");
+let tasks = [
+    Task { id: "a".into(), input: "alpha".into(), depends_on: vec![] },
+    Task { id: "b".into(), input: "beta".into(), depends_on: vec![] },
+    Task { id: "join".into(), input: "summary".into(), depends_on: vec!["a".into(), "b".into()] },
+];
+db.start_graph(&key, "batch", &tasks, 2)?;
+let finished = db.run_ready(&key, "batch", 4, |step, _effect_id| Ok(step.input.to_uppercase()))?;
+assert_eq!(finished.len(), 2);
+let next = db.run_ready(&key, "batch", 4, |step, _| Ok(step.input.to_uppercase()))?;
+assert_eq!(next[0].id, "join");
+# Ok::<(), agent_harness::Error>(())
+```
+
+`run_ready` 启动一批 Rust 线程，在返回前等待所有已启动的回调结束。示例允许本次调用使用 4 个线程，整个工作流同时最多有 2 项处于 `Opening` 或 `Sent`。该限制由共享同一数据库的进程共同遵守。一个回调报错时，成功分支仍会提交，调用返回错误，可用 `workflow` 读取结果。全部完成返回空列表。仍有活动任务但无可领取节点时返回 `Pending`。宿主管理各执行器的超时、资源预算和下一批调度。相同 ACP 会话仍按顺序运行，实际并发需要可独立工作的会话。
+
+**动态拆分**使用 `claim_step` 和 `Dispatch` 领取并启动规划任务。宿主审核新计划、任务规模与权限后，调用 `update_step` 并传入 `StepAction::Expand { output, tasks }`。同一事务保存父任务结果和新任务，把原有后继连接到这批新任务的全部叶子节点。子任务可以再次展开，新增依赖只能引用本批次内的任务，ID 必须在整个工作流内唯一。已开始的任务无法被追加入新的前置条件。任务图只决定何时可执行，工具授权和结果传递由宿主负责。
+
+**恢复**时使用 `pending_steps` 取得所有活动票据。存在多张票据时，旧接口 `pending_step` 返回 `MultiplePending`。调用 `reconcile_steps` 时，由可信宿主按稳定的 `effect_id` 核对外部回执并返回证据。
+
+| 证据 | Rust 的处理 |
+| --- | --- |
+| `Unknown` | 保留待核对状态及占用的并发名额。 |
+| `Completed` | 保存已确认的外部结果。 |
+| `Expanded` | 依据已确认的规划结果保存子任务和依赖。 |
+| `StoppedWithoutEffect` | 原执行确已停止且没有副作用时释放或重新排队。下一批领取会更新票据，保留原幂等键。 |
+
+每次核对只处理一遍活动票据。超时本身不能证明任务没有产生副作用。放弃某项已发送任务会停止整个图，撤销尚未发送的任务，其他已获准发送的分支仍须逐项核对。自定义存储实现需要实现 `WorkflowStore::start_graph` 和 `pending_steps`，并保证领取、并发检查和依赖更新在各自事务内完成。
 
 ## 记忆与权限
 
