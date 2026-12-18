@@ -49,3 +49,33 @@ try {
 ```
 
 宿主负责限制并发数。每个操作可以传入独立的 `AbortSignal`。调用 `close()` 后立即拒绝新任务，取消执行中的调用，等它们结束后释放进程。多次关闭返回同一个 Promise。已入队但未领取的任务保留在 SQLite 中。使用 `db.run` 查询状态、处理未决请求和管理权限。引擎配置由句柄固定，每次调用不能另传 profile 或 engine。跨用户、跨工作区的调用会被拒绝。不要让权限不同的工具配置使用同一个句柄。
+
+## 计数和 Chord
+
+`db.run({ op: 'turnCounts', key })` 读取该会话当前各状态的请求数量，无需安装 Chord。重复读取已完成请求不增加计数。
+
+可选入口 `agent-harness/chord.mjs` 使用 `@earendil-works/chord@1.10.0`。为每个可信会话创建独立本地宿主。装载时固定读者身份，只对宿主开放统计和经授权的记忆查询。请求发起者无法通过方法参数更换读者。不要把同一个本地宿主交给不同用户，或在热重载时将它改绑到另一用户。
+
+```ts
+import { createHost } from '@earendil-works/chord'
+import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context'
+import { Conversation, conversationFacet } from 'agent-harness/chord.mjs'
+
+const host = createHost({ onError: reportError })
+const ctx = BACKGROUND_CONTEXT
+try {
+  await host.load([{ name: '@app/reader', facet: conversationFacet(db, key) }], ctx)
+  const ref = await host.get(Conversation, {}, ctx)
+  try {
+    const counts = await ref.counts({}, ctx)
+    // 调用方需预先授予 memory_search 及必要的跨会话来源权限
+    const notes = await ref.search({ query: '推理', limit: 5 }, ctx)
+  } finally {
+    ref.release()
+  }
+} finally {
+  await host.close(ctx)
+}
+```
+
+通过 Chord 的 Context 传递取消信号和 Pi Telemetry 上下文。默认上下文不导出追踪。适配器使用固定操作名，不把检索词、记忆和身份写进追踪属性。宿主自行配置的其他拦截器和导出器需单独审核。

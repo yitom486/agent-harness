@@ -108,6 +108,12 @@ cargo build --locked --features mcp-stdio --bin agent-harness-memory
 
 宿主负责认证并固定可执行文件、数据库路径和身份参数，参数应使用非敏感标识。不要让不可信的智能体直接读数据库、改启动命令或任意执行本地程序。其他 MCP 服务与智能体自带工具有各自的授权路径。需要使用本库授权表时，负责分发调用的宿主必须在实际执行前检查 `tool_allowed`，单独设置授权记录不会拦截第三方工具。
 
+## 遥测与跨语言绑定
+
+`Harness::turn_counts` 按会话读取各请求状态的当前数量，无需查询原文。启用 ACP 后通过 Rust `tracing` 发出操作类型、共享模式、结果类别和耗时。缓存重放、空队列、执行完成和失败有不同标记。库不安装全局订阅器或导出器。计数是当前数据库快照，追踪是单次调用的观测记录，两者不能直接替代模型用量统计。
+
+[Python](bindings/python/README.md) 和 [Node](bindings/node/README.md) 复用 `bindings/core` 中的 Rust 命令处理与权限规则。Node 可选加载 Chord 的本地只读适配器，使用 Pi Telemetry 的上下文。核心库和 Python 不依赖 Chord，适配器无需独立进程。
+
 ## TypeScript 原生绑定
 
 [bindings/node](bindings/node/README.md) 使用 napi-rs。Node 或 Bun 进程直接调用 Rust。现有 `acp-client` 仍负责与智能体通信。可用 `shareAcp` 显式复用支持多会话的桥接进程。Code Mode 通过智能体的能力协商启用，执行环境由智能体提供。Harness 不再额外启动执行器。
@@ -121,6 +127,7 @@ npm run build --prefix bindings/node -- --release --strip
 npm run typecheck --prefix bindings/node
 npm test --prefix bindings/node
 bun test bindings/node/test/harness.test.cjs
+npm run test:chord --prefix bindings/node
 npm run test:pi --prefix bindings/node
 ```
 

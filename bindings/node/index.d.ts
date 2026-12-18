@@ -35,7 +35,9 @@ type Agent = Scoped & { profile: string; engine: Engine }
 type Prompt = Agent & { request: string; input: string }
 type Tool = Scoped & { server: string; tool: string }
 
+export type TurnCounts = Record<State['kind'], number>
 type Operations = {
+  turnCounts: [Scoped, TurnCounts]
   ask: [Prompt, string]
   enqueue: [Prompt, State]
   runNext: [Agent, Turn | null]

@@ -101,13 +101,15 @@ impl Harness {
         route: Route<'_>,
         cancel: &CancellationToken,
     ) -> Result<Option<Turn>, AcpError> {
-        if cancel.is_cancelled() {
-            return Err(AcpError::Cancelled);
-        }
-        let Some(claim) = self.claim_next(key, &runtime(route.config, profile)?)? else {
-            return Ok(None);
-        };
-        self.execute_acp(claim, route, cancel).map(Some)
+        crate::telemetry::observe("run_next", route.shared.is_some(), || {
+            if cancel.is_cancelled() {
+                return Err(AcpError::Cancelled);
+            }
+            let Some(claim) = self.claim_next(key, &runtime(route.config, profile)?)? else {
+                return Ok((None, "empty"));
+            };
+            Ok((Some(self.execute_acp(claim, route, cancel)?), "completed"))
+        })
     }
 
     /// The host supplies a stable, non-secret profile identifying the agent and account.
@@ -143,21 +145,23 @@ impl Harness {
         route: Route<'_>,
         cancel: &CancellationToken,
     ) -> Result<String, AcpError> {
-        let runtime = runtime(route.config, profile)?;
-        if cancel.is_cancelled() {
-            return Err(AcpError::Cancelled);
-        }
-        let (ticket, resume) = match self.begin(key, &runtime, request, input)? {
-            Start::Replay { output } => return Ok(output),
-            Start::Ready { ticket, resume } => (ticket, resume),
-        };
-        let claim = Claim {
-            ticket,
-            resume,
-            request: request.into(),
-            input: input.into(),
-        };
-        Ok(self.execute_acp(claim, route, cancel)?.output)
+        crate::telemetry::observe("ask", route.shared.is_some(), || {
+            let runtime = runtime(route.config, profile)?;
+            if cancel.is_cancelled() {
+                return Err(AcpError::Cancelled);
+            }
+            let (ticket, resume) = match self.begin(key, &runtime, request, input)? {
+                Start::Replay { output } => return Ok((output, "replayed")),
+                Start::Ready { ticket, resume } => (ticket, resume),
+            };
+            let claim = Claim {
+                ticket,
+                resume,
+                request: request.into(),
+                input: input.into(),
+            };
+            Ok((self.execute_acp(claim, route, cancel)?.output, "completed"))
+        })
     }
 
     fn execute_acp(

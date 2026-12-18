@@ -9,7 +9,9 @@ pub mod acp;
 pub mod mcp;
 pub mod memory;
 mod queue;
+mod telemetry;
 pub use queue::{Claim, State, Unfinished};
+pub use telemetry::TurnCounts;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

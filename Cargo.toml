@@ -11,14 +11,15 @@ mcp = ["dep:rmcp", "dep:tokio", "dep:schemars", "dep:serde_json"]
 mcp-stdio = ["mcp", "rmcp/transport-io"]
 mcp-interop = ["mcp", "rmcp/client", "tokio/time"]
 stdio-interop = ["mcp-interop", "mcp-stdio", "tokio/process"]
-acp = ["dep:agentpools", "dep:agentpools-acp-engine"]
+acp = ["dep:tracing", "dep:agentpools", "dep:agentpools-acp-engine"]
 
 [dependencies]
+tracing = { optional = true, version = "0.1", default-features = false, features = ["std"] }
 rmcp = { version = "=3.16.0", default-features = false, features = ["server", "macros"], optional = true }
 tokio = { version = "1", features = ["rt", "macros", "sync"], optional = true }
 schemars = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
-rusqlite = { version = "0.32.1", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 agentpools = { version = "=0.2.0", optional = true }
@@ -26,6 +27,7 @@ agentpools-acp-engine = { version = "=0.2.0", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 
 [[bin]]
 name = "agent-harness-memory"
@@ -33,6 +35,6 @@ path = "src/bin/memory.rs"
 required-features = ["mcp-stdio"]
 
 [workspace]
-members = ["bindings/node"]
+members = ["bindings/core", "bindings/node", "bindings/python"]
 default-members = ["."]
 resolver = "3"

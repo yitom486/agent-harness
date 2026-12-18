@@ -1,0 +1,25 @@
+# Python 原生绑定
+
+使用 PyO3 和 maturin，最低 Python 3.10。Rust 和 Python 模块共同打包为 wheel，SQLite、会话权限与任务管理均在进程内执行。只有调用智能体时，才需要额外准备 ACP 桥和智能体程序。
+
+```python
+from pathlib import Path
+from agent_harness import Harness
+
+db = Harness(Path.cwd() / "private.sqlite")
+key = {"workspace": "team", "principal": "owner", "channel": "topic", "name": "reading"}
+counts = db.run({"op": "turnCounts", "key": key})
+```
+
+`run` 使用同步调用，在 Rust 工作期间释放 GIL。Python 和 Node 使用相同的命令结构和数据库。可信宿主负责身份、数据库路径、引擎参数和恢复票据。禁止直接转发外部命令。取消由调用方创建 `Cancellation()`，传给 `run(command, token)`，在另一线程调用 `token.cancel()`，随后等待原调用结束。已经提交的数据库操作不会回滚。
+
+已确认支持多个原生会话的智能体可用 `with db.share_acp(options) as bridge`。options 固定 workspace、principal、profile 和 engine。bridge 支持 ask、enqueue、runNext，不再接收 profile 或 engine。退出上下文时会拒绝新调用、取消并等待在途请求、释放桥接进程。Pi Native 使用普通的 `db.run`。
+
+在仓库根目录构建，测试前先安装 tests/fixtures 的依赖。跨语言测试还需先构建 Node 原生模块。
+
+```sh
+uvx maturin build --release --locked --manifest-path bindings/python/Cargo.toml --out target/wheels
+uv venv target/check-python
+uv pip install --python target/check-python/bin/python target/wheels/agent_harness-*.whl
+target/check-python/bin/python -I -m unittest discover -v -s bindings/python/tests
+```

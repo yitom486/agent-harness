@@ -4,13 +4,39 @@
   "private": true,
   "main": "index.cjs",
   "types": "index.d.ts",
-  "files": ["index.cjs", "index.d.ts", "agent-harness.node"],
+  "files": [
+    "index.cjs",
+    "index.d.ts",
+    "agent-harness.node",
+    "chord.mjs",
+    "chord.d.mts"
+  ],
   "scripts": {
     "build": "napi build --no-js --dts native.d.ts",
     "typecheck": "tsc --strict --noEmit --module nodenext --target es2022 test/types.ts",
     "test:pi": "node --test test/pi.cjs",
-    "test": "node --test test/*.test.cjs"
+    "test": "node --test test/*.test.cjs",
+    "build:chord": "tsc --strict --declaration --module nodenext --target es2022 --types node --noEmitOnError chord.mts",
+    "test:chord": "node --test test/chord.mjs",
+    "prebuild": "npm run build:chord",
+    "prepack": "npm run build:chord"
   },
-  "napi": { "binaryName": "agent-harness" },
-  "devDependencies": { "@napi-rs/cli": "^3.0.0", "typescript": "~5.9.3", "@types/node": "^22.0.0" }
+  "napi": {
+    "binaryName": "agent-harness"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.0.0",
+    "typescript": "7.1.2",
+    "@types/node": "26.6.12",
+    "@earendil-works/chord": "1.10.0",
+    "@earendil-works/pi-telemetry": "1.10.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/chord": "1.10.0"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/chord": {
+      "optional": true
+    }
+  }
 }

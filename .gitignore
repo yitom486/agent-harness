@@ -5,3 +5,8 @@ node_modules/
 
 /bindings/node/*.node
 /bindings/node/native.d.ts
+
+__pycache__/
+*.pyc
+/bindings/node/chord.mjs
+/bindings/node/chord.d.mts
